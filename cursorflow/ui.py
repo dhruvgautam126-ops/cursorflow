@@ -12,8 +12,11 @@ from PIL import Image, ImageTk
 
 from .config import CursorFlowConfig
 from .connectors import CONNECTORS, claude_code_command, mcp_snippet
-from .cursor import CANVAS_H, CANVAS_W, STYLES, CursorOverlay, render_cursor_sprite, run_demo
-from .safety import evaluate_action
+from .cursor import CANVAS_H, CANVAS_W, STYLES, render_cursor_sprite, run_demo
+from .discovery import connect_app_mcp, scan_ai_apps
+from .emergency import DoubleEscMonitor
+from .runner import TaskRunner
+from .safety import Verdict
 
 # Monochrome Obsidian / White / Signal-Red Palette
 BG = "#09090B"
@@ -26,7 +29,8 @@ MUTED = "#9A9AA6"
 RED = "#EF4444"
 RED_DARK = "#B91C1C"
 RED_SOFT = "#2A1215"
-BLUE_DOT = "#3B82F6"
+GREEN_SOFT = "#141418"
+BLUE_ACCENT = "#3B82F6"
 
 ICON_ICO = Path(__file__).resolve().parents[1] / "assets" / "cursorflow.ico"
 
@@ -42,11 +46,12 @@ def _bgra_to_photo(raw: bytes, scale: float = 0.78) -> ImageTk.PhotoImage:
 class CursorFlowApp:
     def __init__(self, cfg: CursorFlowConfig | None = None) -> None:
         self.cfg = cfg or CursorFlowConfig.load()
+        self.runner = TaskRunner(self.cfg)
         self.root = tk.Tk()
         self.root.title("CursorFlow")
         self.root.configure(bg=BG)
-        self.root.geometry("980x640")
-        self.root.minsize(820, 540)
+        self.root.geometry("1040x680")
+        self.root.minsize(860, 560)
         if ICON_ICO.is_file():
             try:
                 self.root.iconbitmap(str(ICON_ICO))
@@ -57,14 +62,89 @@ class CursorFlowApp:
         self._active_tab = "studio"
         self._nav_buttons: dict[str, tk.Button] = {}
         self._pages: dict[str, tk.Frame] = {}
-        self._overlay: CursorOverlay | None = None
+        self._last_report_md = ""
+        self._auto_copy_var = tk.BooleanVar(value=True)
 
         self._build_layout()
         self._show_tab("studio")
 
+        # Global Double-Escape emergency stop
+        self._esc_monitor = DoubleEscMonitor(self._on_emergency_stop, window_s=1.0)
+        self._esc_monitor.start()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        # First-run consent prompt
+        if not self.cfg.onboarding_done:
+            self.root.after(220, self._show_onboarding_modal)
+
+    def _on_close(self) -> None:
+        self.runner.emergency_stop()
+        self._esc_monitor.stop()
+        self.root.destroy()
+
+    def _on_emergency_stop(self) -> None:
+        self.runner.emergency_stop()
+
+        def _notify() -> None:
+            self.stop_badge_var.set("STOPPED (Esc ×2)")
+            self._log("EMERGENCY STOP triggered (Esc ×2 within 1 s). All pending tasks cancelled.")
+
+        self.root.after(0, _notify)
+
+    def _show_onboarding_modal(self) -> None:
+        win = tk.Toplevel(self.root)
+        win.title("Welcome to CursorFlow")
+        win.configure(bg=BG)
+        win.geometry("500x340")
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.grab_set()
+
+        wrap = tk.Frame(win, bg=BG, padx=26, pady=22, highlightbackground=BORDER, highlightthickness=1)
+        wrap.pack(fill="both", expand=True)
+
+        tk.Label(wrap, text="First-Time Setup", bg=BG, fg=RED, font=("Segoe UI Semibold", 8)).pack(anchor="w")
+        tk.Label(wrap, text="Allow Local AI App Discovery?", bg=BG, fg=WHITE, font=("Segoe UI Semibold", 15)).pack(anchor="w", pady=(4, 8))
+        tk.Label(
+            wrap,
+            text=(
+                "CursorFlow can scan standard local config folders to detect Google Antigravity, "
+                "Claude Desktop, Claude Code, ChatGPT, Cursor IDE, Gemini CLI, Windsurf, Zed, Ollama, "
+                "and LM Studio so you can connect MCP with one click.\n\n"
+                "• Read-only scan — API keys and secrets are never read or uploaded.\n"
+                "• Backups (.bak) are always created before updating any config.\n"
+                "• Default mode stays DRY-RUN. Press Esc ×2 anytime to stop."
+            ),
+            bg=BG,
+            fg=MUTED,
+            font=("Segoe UI", 9),
+            justify="left",
+            wraplength=440,
+        ).pack(anchor="w", pady=(0, 20))
+
+        btns = tk.Frame(wrap, bg=BG)
+        btns.pack(fill="x", side="bottom")
+
+        def allow() -> None:
+            self.cfg.onboarding_done = True
+            self.cfg.file_access_granted = True
+            self.cfg.save()
+            win.destroy()
+            self._show_tab("autoconnect")
+            self._refresh_discovery()
+
+        def skip() -> None:
+            self.cfg.onboarding_done = True
+            self.cfg.file_access_granted = False
+            self.cfg.save()
+            win.destroy()
+            self._log("Skipped local file scan. You can grant access anytime in Auto-Connect.")
+
+        tk.Button(btns, text="Allow & Scan Apps", bg=RED, fg=WHITE, activebackground=RED_DARK, bd=0, font=("Segoe UI Semibold", 9), padx=16, pady=8, cursor="hand2", command=allow).pack(side="right", padx=(8, 0))
+        tk.Button(btns, text="Not Now", bg=SURFACE, fg=MUTED, activebackground=SURFACE_2, bd=0, font=("Segoe UI", 9), padx=16, pady=8, cursor="hand2", command=skip).pack(side="right")
+
     def _build_layout(self) -> None:
-        # Left Sidebar
-        side = tk.Frame(self.root, bg=SIDEBAR, width=210, highlightbackground=BORDER, highlightthickness=1)
+        side = tk.Frame(self.root, bg=SIDEBAR, width=224, highlightbackground=BORDER, highlightthickness=1)
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
 
@@ -79,8 +159,9 @@ class CursorFlowApp:
 
         for key, label in (
             ("studio", "Studio"),
+            ("autoconnect", "Auto-Connect"),
             ("cursors", "Cursors"),
-            ("connect", "Connect (20)"),
+            ("connect", "All 20 Apps"),
             ("safety", "Safety Guard"),
             ("settings", "Settings"),
         ):
@@ -102,19 +183,19 @@ class CursorFlowApp:
             btn.pack(fill="x", padx=8, pady=2)
             self._nav_buttons[key] = btn
 
-        # Bottom mode badge in sidebar
         foot = tk.Frame(side, bg=SIDEBAR, padx=16, pady=14)
         foot.pack(side="bottom", fill="x")
         tk.Frame(foot, bg=BORDER, height=1).pack(fill="x", pady=(0, 10))
         self.mode_badge_var = tk.StringVar(value=f"MODE: {self.cfg.mode.upper()}")
-        tk.Label(foot, textvariable=self.mode_badge_var, bg=RED_SOFT, fg=RED, font=("Segoe UI Semibold", 8), padx=8, pady=4).pack(fill="x")
-        tk.Label(foot, text="Esc ×2 stops any action", bg=SIDEBAR, fg=MUTED, font=("Segoe UI", 8), pady=6).pack(anchor="w")
+        tk.Label(foot, textvariable=self.mode_badge_var, bg=SURFACE_2, fg=WHITE, font=("Segoe UI Semibold", 8), padx=8, pady=4).pack(fill="x", pady=(0, 4))
+        self.stop_badge_var = tk.StringVar(value="GUARD: ESC ×2 READY")
+        tk.Label(foot, textvariable=self.stop_badge_var, bg=RED_SOFT, fg=RED, font=("Segoe UI Semibold", 8), padx=8, pady=4).pack(fill="x")
 
-        # Main Content Area
         self.content = tk.Frame(self.root, bg=BG)
         self.content.pack(side="left", fill="both", expand=True)
 
         self._pages["studio"] = self._build_studio(self.content)
+        self._pages["autoconnect"] = self._build_autoconnect(self.content)
         self._pages["cursors"] = self._build_cursors(self.content)
         self._pages["connect"] = self._build_connect(self.content)
         self._pages["safety"] = self._build_safety(self.content)
@@ -122,7 +203,7 @@ class CursorFlowApp:
 
     def _show_tab(self, key: str) -> None:
         self._active_tab = key
-        for k, frame in self._pages.items():
+        for frame in self._pages.values():
             frame.pack_forget()
         self._pages[key].pack(fill="both", expand=True)
         for k, btn in self._nav_buttons.items():
@@ -130,6 +211,8 @@ class CursorFlowApp:
                 btn.configure(bg=SURFACE_2, fg=WHITE, font=("Segoe UI Semibold", 10))
             else:
                 btn.configure(bg=SIDEBAR, fg=MUTED, font=("Segoe UI", 10))
+        if key == "autoconnect" and self.cfg.file_access_granted:
+            self._refresh_discovery()
 
     def _header(self, parent: tk.Frame, title: str, subtitle: str) -> None:
         hdr = tk.Frame(parent, bg=BG, padx=26, pady=18)
@@ -140,12 +223,11 @@ class CursorFlowApp:
 
     def _build_studio(self, parent: tk.Frame) -> tk.Frame:
         page = tk.Frame(parent, bg=BG)
-        self._header(page, "Studio", "Fast, safety-gated command bar. Defaults to dry-run so nothing clicks by mistake.")
+        self._header(page, "Studio", "Type a task — CursorFlow animates, enforces Safety Guard, and generates a report for Antigravity/ChatGPT/Claude.")
 
         body = tk.Frame(page, bg=BG, padx=26, pady=18)
         body.pack(fill="both", expand=True)
 
-        # Mode selector row
         mode_row = tk.Frame(body, bg=BG)
         mode_row.pack(fill="x", pady=(0, 14))
         tk.Label(mode_row, text="Mode", bg=BG, fg=MUTED, font=("Segoe UI Semibold", 9)).pack(side="left", padx=(0, 10))
@@ -168,70 +250,130 @@ class CursorFlowApp:
             b.pack(side="left", padx=(0, 6))
             self._mode_btns[m] = b
 
-        # Command composer
+        tk.Checkbutton(
+            mode_row,
+            text="Auto-copy report to clipboard",
+            variable=self._auto_copy_var,
+            bg=BG,
+            fg=MUTED,
+            selectcolor=SURFACE_2,
+            activebackground=BG,
+            activeforeground=WHITE,
+            font=("Segoe UI", 8),
+        ).pack(side="right")
+
         comp = tk.Frame(body, bg=SURFACE, padx=12, pady=10, highlightbackground=BORDER, highlightthickness=1)
         comp.pack(fill="x", pady=(0, 12))
         self.cmd_entry = tk.Entry(comp, bg=SURFACE, fg=WHITE, insertbackground=RED, relief="flat", font=("Segoe UI", 11))
         self.cmd_entry.pack(side="left", fill="x", expand=True, padx=(4, 10))
-        self.cmd_entry.insert(0, "scroll down")
+        self.cmd_entry.insert(0, "Check open workspace and summarize status")
         self.cmd_entry.bind("<Return>", lambda _e: self._dispatch_command())
 
-        tk.Button(
-            comp,
-            text="Run",
-            bg=RED,
-            fg=WHITE,
-            activebackground=RED_DARK,
-            activeforeground=WHITE,
-            bd=0,
-            font=("Segoe UI Semibold", 9),
-            padx=18,
-            pady=6,
-            cursor="hand2",
-            command=self._dispatch_command,
-        ).pack(side="right")
+        tk.Button(comp, text="Run Task", bg=RED, fg=WHITE, activebackground=RED_DARK, bd=0, font=("Segoe UI Semibold", 9), padx=16, pady=6, cursor="hand2", command=self._dispatch_command).pack(side="right")
 
-        # Quick test buttons
         qrow = tk.Frame(body, bg=BG)
-        qrow.pack(fill="x", pady=(0, 16))
+        qrow.pack(fill="x", pady=(0, 14))
         for label, sample in (
-            ("Demo Cursor Flow", "__demo__"),
-            ("Test Scroll", "scroll down"),
+            ("Demo Cursors", "__demo__"),
+            ("Copy Last Report", "__copy_report__"),
             ("Test Payment Guard", "click pay now checkout"),
             ("Test Delete Guard", "delete old project folder"),
             ("Test Bad Link Block", "open javascript:alert(1)"),
         ):
-            tk.Button(
-                qrow,
-                text=label,
-                bg=SURFACE,
-                fg=WHITE,
-                activebackground=SURFACE_2,
-                activeforeground=WHITE,
-                bd=0,
-                font=("Segoe UI", 8),
-                padx=10,
-                pady=5,
-                cursor="hand2",
-                command=lambda s=sample: self._quick_action(s),
-            ).pack(side="left", padx=(0, 6))
+            tk.Button(qrow, text=label, bg=SURFACE, fg=WHITE, activebackground=SURFACE_2, bd=0, font=("Segoe UI", 8), padx=10, pady=5, cursor="hand2", command=lambda s=sample: self._quick_action(s)).pack(side="left", padx=(0, 6))
 
-        # Activity log
-        tk.Label(body, text="ACTIVITY LOG", bg=BG, fg=MUTED, font=("Segoe UI Semibold", 8)).pack(anchor="w", pady=(4, 6))
+        tk.Label(body, text="ACTIVITY & REPORT LOG", bg=BG, fg=MUTED, font=("Segoe UI Semibold", 8)).pack(anchor="w", pady=(4, 6))
         log_wrap = tk.Frame(body, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1)
         log_wrap.pack(fill="both", expand=True)
         self.log_text = tk.Text(log_wrap, bg=SURFACE, fg=WHITE, insertbackground=RED, relief="flat", font=("Consolas", 9), padx=12, pady=10, wrap="word")
         self.log_text.pack(fill="both", expand=True)
-        self._log("Ready. Mode is set to dry-run. Safety Guard active (delete, payment, send, credentials, bad links).")
+        self._log("Ready. Press Esc twice within 1 second anytime for emergency stop.")
         return page
+
+    def _build_autoconnect(self, parent: tk.Frame) -> tk.Frame:
+        page = tk.Frame(parent, bg=BG)
+        self._header(page, "Auto-Connect (Antigravity & Local AI Apps)", "One-click MCP setup with automatic .bak backups. Never modifies secrets.")
+
+        top = tk.Frame(page, bg=BG, padx=26, pady=12)
+        top.pack(fill="x")
+        tk.Button(top, text="Scan Local AI Apps", bg=RED, fg=WHITE, activebackground=RED_DARK, bd=0, font=("Segoe UI Semibold", 9), padx=14, pady=6, cursor="hand2", command=self._grant_and_scan).pack(side="left", padx=(0, 8))
+        tk.Button(top, text="Connect Antigravity Now", bg=WHITE, fg=BG, bd=0, font=("Segoe UI Semibold", 9), padx=14, pady=6, cursor="hand2", command=lambda: self._do_connect("antigravity")).pack(side="left")
+
+        wrap = tk.Frame(page, bg=BG, padx=26, pady=4)
+        wrap.pack(fill="both", expand=True)
+        canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0)
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
+        self._scan_inner = tk.Frame(canvas, bg=BG)
+        self._scan_inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=self._scan_inner, anchor="nw", width=740)
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        tk.Label(self._scan_inner, text="Click 'Scan Local AI Apps' to detect installed AI tools on this PC.", bg=BG, fg=MUTED, font=("Segoe UI", 9), pady=18).pack(anchor="w")
+        return page
+
+    def _grant_and_scan(self) -> None:
+        if not self.cfg.file_access_granted:
+            ok = messagebox.askyesno(
+                "Grant Read-Only Config Access?",
+                "Allow CursorFlow to check standard local config folders for installed AI apps (Antigravity, Claude, Cursor, Gemini, Ollama, etc.)?\n\nAPI keys are never read.",
+            )
+            if not ok:
+                return
+            self.cfg.file_access_granted = True
+            self.cfg.onboarding_done = True
+            self.cfg.save()
+        self._refresh_discovery()
+
+    def _refresh_discovery(self) -> None:
+        for child in self._scan_inner.winfo_children():
+            child.destroy()
+        detections = scan_ai_apps()
+        for det in detections:
+            row = tk.Frame(self._scan_inner, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1, padx=14, pady=10)
+            row.pack(fill="x", pady=4)
+            left = tk.Frame(row, bg=SURFACE)
+            left.pack(side="left", fill="x", expand=True)
+            status = "CONNECTED" if det.connected else ("FOUND" if det.installed else "NOT FOUND")
+            st_col = WHITE if det.connected else (RED if det.installed else MUTED)
+            tk.Label(left, text=f"{det.name}   [{status}]", bg=SURFACE, fg=st_col, font=("Segoe UI Semibold", 10)).pack(anchor="w")
+            tk.Label(left, text=f"{det.note}  ·  {det.config_path}", bg=SURFACE, fg=MUTED, font=("Segoe UI", 8)).pack(anchor="w")
+
+            if det.kind in ("plugin", "mcp-json") and (det.installed or det.id == "antigravity"):
+                btn_lbl = "Reconnect" if det.connected else "Connect MCP"
+                tk.Button(
+                    row,
+                    text=btn_lbl,
+                    bg=WHITE if det.id == "antigravity" else SURFACE_2,
+                    fg=BG if det.id == "antigravity" else WHITE,
+                    bd=0,
+                    font=("Segoe UI Semibold", 8),
+                    padx=12,
+                    pady=5,
+                    cursor="hand2",
+                    command=lambda aid=det.id: self._do_connect(aid),
+                ).pack(side="right")
+
+    def _do_connect(self, app_id: str) -> None:
+        ok = messagebox.askyesno(
+            "Confirm MCP Connection",
+            f"Connect CursorFlow MCP to '{app_id}'?\n\nExisting JSON configs will be backed up to *.cursorflow.bak first.",
+        )
+        if not ok:
+            return
+        success, msg = connect_app_mcp(app_id)
+        self._log(msg)
+        if success:
+            messagebox.showinfo("Connected", msg)
+            if self.cfg.file_access_granted:
+                self._refresh_discovery()
+        else:
+            messagebox.showerror("Connection Failed", msg)
 
     def _set_mode(self, mode: str) -> None:
         if mode == "live":
-            ok = messagebox.askyesno(
-                "Enable Live Mode?",
-                "Live mode allows CursorFlow to send real input actions (still protected by Safety Guard).\n\nSwitch to LIVE mode?",
-                icon="warning",
-            )
+            ok = messagebox.askyesno("Enable Live Mode?", "Live mode allows real actions (still protected by Safety Guard and Esc ×2).\n\nSwitch to LIVE mode?", icon="warning")
             if not ok:
                 return
         self.cfg.mode = mode
@@ -248,8 +390,14 @@ class CursorFlowApp:
 
     def _quick_action(self, sample: str) -> None:
         if sample == "__demo__":
-            self._log("Launching live animated cursor showcase (Liquid Blue Bubble + Black Rounded Pointer)...")
+            self._log("Playing live animated cursor showcase...")
             threading.Thread(target=lambda: run_demo(self.cfg.cursor_style), daemon=True).start()
+            return
+        if sample == "__copy_report__":
+            if self._last_report_md:
+                self._copy(self._last_report_md, "Copied latest task report to clipboard.")
+            else:
+                messagebox.showinfo("No Report", "Run a task first to generate a report.")
             return
         self.cmd_entry.delete(0, "end")
         self.cmd_entry.insert(0, sample)
@@ -259,25 +407,30 @@ class CursorFlowApp:
         text = self.cmd_entry.get().strip()
         if not text:
             return
-        t0 = time.perf_counter()
-        v = evaluate_action(text, self.cfg)
-        ms = (time.perf_counter() - t0) * 1000
-        if v.decision == "block":
-            self._log(f"BLOCKED ({v.category}, {ms:.2f} ms): {v.reason}")
-            messagebox.showerror("Blocked by Safety Guard", f"{v.reason}\n\nAction: {text}")
-            return
-        if v.decision == "confirm":
-            self._log(f"CONFIRM REQUIRED ({v.category}, {ms:.2f} ms): {text}")
-            allow = messagebox.askyesno(
-                f"Confirm {v.category.title()} Action",
-                f"{v.reason}\n\nRequested action:\n  {text}\n\nAllow this action?",
+        self.stop_badge_var.set("GUARD: ESC ×2 READY")
+
+        def confirm_on_ui(verdict: Verdict, task: str) -> bool:
+            return messagebox.askyesno(
+                f"Confirm {verdict.category.title()} Action",
+                f"{verdict.reason}\n\nRequested action:\n  {task}\n\nAllow this action?",
                 icon="warning",
             )
-            if not allow:
-                self._log(f"CANCELLED by user ({v.category}): {text}")
-                return
-            self._log(f"USER ALLOWED ({v.category}): {text}")
-        self._log(f"[{self.cfg.mode.upper()}] {ms:.2f} ms -> {text}")
+
+        report = self.runner.execute(
+            text,
+            animate=(self.cfg.mode != "dry-run"),
+            confirm_cb=confirm_on_ui,
+            log_cb=self._log,
+        )
+        self._last_report_md = report.format_markdown()
+        self._log(self._last_report_md)
+        if report.status == "blocked":
+            messagebox.showerror("Blocked by Safety Guard", report.summary)
+        elif report.status == "completed" and self._auto_copy_var.get():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self._last_report_md)
+            self.root.update_idletasks()
+            self._log("Report auto-copied to clipboard — ready to paste into Antigravity, ChatGPT, or Claude.")
 
     def _build_cursors(self, parent: tk.Frame) -> tk.Frame:
         page = tk.Frame(parent, bg=BG)
@@ -291,33 +444,10 @@ class CursorFlowApp:
         tk.Label(top, text="Pointer Style", bg=BG, fg=MUTED, font=("Segoe UI Semibold", 9)).pack(side="left", padx=(0, 10))
         self._style_btns: dict[str, tk.Button] = {}
         for st in STYLES:
-            btn = tk.Button(
-                top,
-                text=st.replace("-", " ").title(),
-                bg=RED if self.cfg.cursor_style == st else SURFACE,
-                fg=WHITE if self.cfg.cursor_style == st else MUTED,
-                bd=0,
-                font=("Segoe UI Semibold", 8),
-                padx=12,
-                pady=5,
-                cursor="hand2",
-                command=lambda s=st: self._select_style(s),
-            )
+            btn = tk.Button(top, text=st.replace("-", " ").title(), bg=RED if self.cfg.cursor_style == st else SURFACE, fg=WHITE if self.cfg.cursor_style == st else MUTED, bd=0, font=("Segoe UI Semibold", 8), padx=12, pady=5, cursor="hand2", command=lambda s=st: self._select_style(s))
             btn.pack(side="left", padx=(0, 6))
             self._style_btns[st] = btn
-
-        tk.Button(
-            top,
-            text="Play Live Demo on Screen",
-            bg=WHITE,
-            fg=BG,
-            bd=0,
-            font=("Segoe UI Semibold", 9),
-            padx=14,
-            pady=5,
-            cursor="hand2",
-            command=lambda: threading.Thread(target=lambda: run_demo(self.cfg.cursor_style), daemon=True).start(),
-        ).pack(side="right")
+        tk.Button(top, text="Play Live Demo on Screen", bg=WHITE, fg=BG, bd=0, font=("Segoe UI Semibold", 9), padx=14, pady=5, cursor="hand2", command=lambda: threading.Thread(target=lambda: run_demo(self.cfg.cursor_style), daemon=True).start()).pack(side="right")
 
         grid = tk.Frame(body, bg=BG)
         grid.pack(fill="both", expand=True)
@@ -351,16 +481,15 @@ class CursorFlowApp:
 
     def _build_connect(self, parent: tk.Frame) -> tk.Frame:
         page = tk.Frame(parent, bg=BG)
-        self._header(page, "Connect (20 AI Apps & Providers)", "Copy ready-to-paste MCP configs for Antigravity, Claude, Cursor, Gemini, OpenRouter, Ollama, and more.")
+        self._header(page, "All 20 AI Apps & Providers", "Manual copyable MCP snippets and provider key status.")
 
         body = tk.Frame(page, bg=BG, padx=26, pady=14)
         body.pack(fill="both", expand=True)
-
         canvas = tk.Canvas(body, bg=BG, highlightthickness=0)
         sb = ttk.Scrollbar(body, orient="vertical", command=canvas.yview)
         inner = tk.Frame(canvas, bg=BG)
         inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.create_window((0, 0), window=inner, anchor="nw", width=690)
+        canvas.create_window((0, 0), window=inner, anchor="nw", width=740)
         canvas.configure(yscrollcommand=sb.set)
         canvas.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
@@ -371,28 +500,14 @@ class CursorFlowApp:
             left = tk.Frame(row, bg=SURFACE)
             left.pack(side="left", fill="x", expand=True)
             tag = "FREE TIER" if c.free_tier else c.kind.upper()
-            tk.Label(left, text=f"{c.name}  ", bg=SURFACE, fg=WHITE, font=("Segoe UI Semibold", 10)).pack(anchor="w")
+            tk.Label(left, text=f"{c.name}", bg=SURFACE, fg=WHITE, font=("Segoe UI Semibold", 10)).pack(anchor="w")
             tk.Label(left, text=f"[{tag}]  {c.description}", bg=SURFACE, fg=MUTED, font=("Segoe UI", 8)).pack(anchor="w")
-
             if c.kind == "ide-agent":
                 cmd = claude_code_command() if c.id == "claude-code" else mcp_snippet(c.id)
-                tk.Button(
-                    row,
-                    text="Copy Config",
-                    bg=WHITE,
-                    fg=BG,
-                    bd=0,
-                    font=("Segoe UI Semibold", 8),
-                    padx=12,
-                    pady=5,
-                    cursor="hand2",
-                    command=lambda s=cmd, n=c.name: self._copy(s, f"Copied MCP config for {n}"),
-                ).pack(side="right")
+                tk.Button(row, text="Copy Config", bg=WHITE, fg=BG, bd=0, font=("Segoe UI Semibold", 8), padx=12, pady=5, cursor="hand2", command=lambda s=cmd, n=c.name: self._copy(s, f"Copied MCP config for {n}")).pack(side="right")
             else:
                 has_key = self.cfg.has_api_key(c.id)
-                status_txt = "READY" if has_key else (c.env_key or "LOCAL")
-                fg_col = WHITE if has_key else RED
-                tk.Label(row, text=status_txt, bg=SURFACE_2, fg=fg_col, font=("Segoe UI Semibold", 8), padx=10, pady=4).pack(side="right")
+                tk.Label(row, text="READY" if has_key else (c.env_key or "LOCAL"), bg=SURFACE_2, fg=WHITE if has_key else RED, font=("Segoe UI Semibold", 8), padx=10, pady=4).pack(side="right")
         return page
 
     def _copy(self, text: str, note: str) -> None:
@@ -404,11 +519,9 @@ class CursorFlowApp:
 
     def _build_safety(self, parent: tk.Frame) -> tk.Frame:
         page = tk.Frame(parent, bg=BG)
-        self._header(page, "Safety Guard", "Protects against accidental deletes, payments, external sends, and bad links.")
-
+        self._header(page, "Safety Guard", "Prevents accidental deletes, payments, external sends, and untrusted links.")
         body = tk.Frame(page, bg=BG, padx=26, pady=18)
         body.pack(fill="both", expand=True)
-
         items = [
             ("require_confirm_payment", "Ask confirmation before any payment, checkout, or transfer"),
             ("require_confirm_delete", "Ask confirmation before any delete, remove, or format action"),
@@ -420,20 +533,7 @@ class CursorFlowApp:
         for attr, desc in items:
             var = tk.BooleanVar(value=bool(getattr(self.cfg, attr)))
             self._safety_vars[attr] = var
-            cb = tk.Checkbutton(
-                body,
-                text=f"  {desc}",
-                variable=var,
-                bg=BG,
-                fg=WHITE,
-                selectcolor=SURFACE_2,
-                activebackground=BG,
-                activeforeground=WHITE,
-                font=("Segoe UI", 10),
-                anchor="w",
-                command=self._save_safety,
-            )
-            cb.pack(fill="x", pady=6)
+            tk.Checkbutton(body, text=f"  {desc}", variable=var, bg=BG, fg=WHITE, selectcolor=SURFACE_2, activebackground=BG, activeforeground=WHITE, font=("Segoe UI", 10), anchor="w", command=self._save_safety).pack(fill="x", pady=6)
         return page
 
     def _save_safety(self) -> None:
@@ -444,8 +544,7 @@ class CursorFlowApp:
 
     def _build_settings(self, parent: tk.Frame) -> tk.Frame:
         page = tk.Frame(parent, bg=BG)
-        self._header(page, "Settings", "Choose your default provider, model, or custom OpenAI-compatible gateway.")
-
+        self._header(page, "Settings", "Default provider, model, and custom OpenAI-compatible gateway.")
         body = tk.Frame(page, bg=BG, padx=26, pady=18)
         body.pack(fill="both", expand=True)
 
@@ -456,33 +555,10 @@ class CursorFlowApp:
             e.insert(0, default)
             return e
 
-        self._prov_e = row("Default Provider (gemini, openai, anthropic, openrouter, groq, deepseek, mistral, ollama, lmstudio, custom)", self.cfg.provider)
+        self._prov_e = row("Default Provider", self.cfg.provider)
         self._model_e = row("Default Model", self.cfg.model)
-        self._url_e = row("Custom Gateway Base URL (optional, e.g. http://localhost:11434/v1)", self.cfg.custom_base_url)
-
-        tk.Label(
-            body,
-            text="API keys are read securely from your Windows environment variables (e.g. GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENROUTER_API_KEY). Nothing secret is written to disk.",
-            bg=BG,
-            fg=MUTED,
-            font=("Segoe UI", 8),
-            wraplength=640,
-            justify="left",
-        ).pack(anchor="w", pady=(14, 12))
-
-        tk.Button(
-            body,
-            text="Save Settings",
-            bg=RED,
-            fg=WHITE,
-            activebackground=RED_DARK,
-            bd=0,
-            font=("Segoe UI Semibold", 9),
-            padx=18,
-            pady=7,
-            cursor="hand2",
-            command=self._save_settings,
-        ).pack(anchor="w")
+        self._url_e = row("Custom Gateway Base URL (optional)", self.cfg.custom_base_url)
+        tk.Button(body, text="Save Settings", bg=RED, fg=WHITE, activebackground=RED_DARK, bd=0, font=("Segoe UI Semibold", 9), padx=18, pady=7, cursor="hand2", command=self._save_settings).pack(anchor="w", pady=(16, 0))
         return page
 
     def _save_settings(self) -> None:

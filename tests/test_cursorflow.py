@@ -55,3 +55,51 @@ def test_all_cursor_designs_render():
     for action in ACTIONS:
         raw = render_cursor_sprite(action.upper(), action=action, pulse_progress=0.35, anim_phase=0.25)
         assert len(raw) == CANVAS_W * CANVAS_H * 4
+
+
+def test_double_esc_monitor():
+    from cursorflow.emergency import DoubleEscMonitor
+
+    fired = []
+    mon = DoubleEscMonitor(lambda: fired.append(True), window_s=1.0)
+    assert mon.feed_press(10.0) is False
+    assert mon.feed_press(12.0) is False  # outside 1.0 s window
+    assert mon.feed_press(12.5) is True   # inside 1.0 s window -> fires!
+    assert len(fired) == 1
+
+
+def test_task_runner_report_and_guards():
+    from cursorflow.runner import TaskRunner
+
+    cfg = CursorFlowConfig()
+    runner = TaskRunner(cfg)
+
+    r_ok = runner.execute("scroll down", animate=False)
+    assert r_ok.status == "completed"
+    assert "COMPLETED" in r_ok.format_markdown()
+
+    r_pay = runner.execute("pay checkout invoice", animate=False, confirm_cb=lambda _v, _t: False)
+    assert r_pay.status == "cancelled"
+    assert r_pay.verdict.category == "payment"
+
+    r_blk = runner.execute("open javascript:alert(1)", animate=False)
+    assert r_blk.status == "blocked"
+
+
+def test_auto_connect_creates_backup_and_plugin(tmp_path):
+    from cursorflow.discovery import connect_app_mcp
+
+    # Antigravity plugin install
+    mcp_file = tmp_path / "cursorflow" / "mcp_config.json"
+    ok, _msg = connect_app_mcp("antigravity", config_path=mcp_file)
+    assert ok and mcp_file.is_file()
+    assert "cursorflow" in mcp_file.read_text(encoding="utf-8")
+
+    # Existing JSON config backup + merge
+    claude_cfg = tmp_path / "claude_desktop_config.json"
+    claude_cfg.write_text(json.dumps({"mcpServers": {"other": {"command": "foo"}}}), encoding="utf-8")
+    ok, _msg = connect_app_mcp("claude-desktop", config_path=claude_cfg)
+    assert ok
+    assert (tmp_path / "claude_desktop_config.json.cursorflow.bak").is_file()
+    merged = json.loads(claude_cfg.read_text(encoding="utf-8"))
+    assert "other" in merged["mcpServers"] and "cursorflow" in merged["mcpServers"]

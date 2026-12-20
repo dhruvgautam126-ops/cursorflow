@@ -42,7 +42,9 @@ class CursorFlowConfig:
     require_confirm_credentials: bool = True
     block_untrusted_links: bool = True
     fast_mode: bool = True
-    connected_apps: list[str] = field(default_factory=lambda: ["antigravity", "claude-desktop", "gemini"])
+    onboarding_done: bool = False
+    file_access_granted: bool = False
+    connected_apps: list[str] = field(default_factory=lambda: ["antigravity"])
 
     def save(self, path: Path | None = None) -> Path:
         target = path or CONFIG_FILE
