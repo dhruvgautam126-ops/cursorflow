@@ -1,0 +1,69 @@
+"""CLI entry point for CursorFlow."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+from . import __version__
+from .config import CursorFlowConfig
+from .connectors import CONNECTORS, claude_code_command, mcp_snippet
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="cursorflow", description="Minimalist, safety-first AI desktop companion & MCP hub.")
+    p.add_argument("--version", action="version", version=f"cursorflow {__version__}")
+    sub = p.add_subparsers(dest="cmd")
+
+    sub.add_parser("ui", help="launch the CursorFlow desktop app")
+
+    demo = sub.add_parser("demo-cursor", help="flow every CursorFlow pointer animation on screen")
+    demo.add_argument("--style", default="apple-black", choices=["apple-black", "stealth-white", "crimson-edge"])
+
+    sub.add_parser("mcp", help="run the CursorFlow MCP server over stdio")
+
+    conn = sub.add_parser("connect", help="list all 20 AI connectors or print an MCP snippet")
+    conn.add_argument("app_id", nargs="?", help="optional connector id (e.g. antigravity, claude-desktop, claude-code, cursor-ide)")
+
+    sub.add_parser("doctor", help="check local readiness (env var names only, never prints values)")
+
+    args = p.parse_args(argv)
+    cmd = args.cmd or "ui"
+
+    if cmd == "ui":
+        from .ui import launch_app
+
+        return launch_app()
+    if cmd == "demo-cursor":
+        from .cursor import run_demo
+
+        return run_demo(style=args.style)
+    if cmd == "mcp":
+        from .mcp_server import run
+
+        run()
+        return 0
+    if cmd == "connect":
+        if args.app_id:
+            if args.app_id == "claude-code":
+                print(claude_code_command())
+            else:
+                print(mcp_snippet(args.app_id))
+            return 0
+        for c in CONNECTORS:
+            free = " [free]" if c.free_tier else ""
+            print(f"{c.id:16s}  {c.kind:10s}  {c.name}{free}")
+        return 0
+    if cmd == "doctor":
+        cfg = CursorFlowConfig.load()
+        print(f"CursorFlow {__version__} | mode={cfg.mode} | provider={cfg.provider} | style={cfg.cursor_style}")
+        for c in CONNECTORS:
+            if c.env_key:
+                state = "set" if cfg.has_api_key(c.id) else "missing"
+                print(f"  {c.env_key:20s}  {state}")
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

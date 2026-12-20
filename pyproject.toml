@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cursorflow"
+version = "0.1.0"
+description = "Minimalist, safety-first AI desktop companion cursor connecting Antigravity, Gemini, Claude, Claude Code, ChatGPT, OpenRouter, Ollama, and 18+ AI apps via MCP."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "Pillow>=10.0",
+]
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.0"]
+http = ["httpx>=0.27"]
+capture = ["mss>=9.0"]
+all = ["mcp>=1.0", "httpx>=0.27", "mss>=9.0"]
+
+[project.scripts]
+cursorflow = "cursorflow.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["cursorflow*"]
