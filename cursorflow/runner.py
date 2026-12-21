@@ -1,15 +1,34 @@
-"""CursorFlow task runner with Safety Guard, cursor animation, and report-back."""
+"""CursorFlow task runner with instant actions, custom LLM gateway, Safety Guard, and report-back."""
 
 from __future__ import annotations
 
+import json
+import re
 import threading
 import time
+import urllib.error
+import urllib.request
+import webbrowser
 from dataclasses import dataclass, field
 from typing import Callable
 
 from .config import CursorFlowConfig
+from .connectors import get_connector
 from .cursor import CursorOverlay
 from .safety import Verdict, evaluate_action
+
+_OPEN_SITE_RE = re.compile(r"^(?:open|go\s+to|visit|search)\s+(.+)$", re.I)
+
+KNOWN_SITES = {
+    "google": "https://www.google.com",
+    "youtube": "https://www.youtube.com",
+    "github": "https://github.com",
+    "chatgpt": "https://chatgpt.com",
+    "claude": "https://claude.ai",
+    "gemini": "https://gemini.google.com",
+    "gmail": "https://mail.google.com",
+    "reddit": "https://www.reddit.com",
+}
 
 
 @dataclass
@@ -37,6 +56,44 @@ class TaskReport:
         if self.summary:
             lines.append(f"- **Summary:** {self.summary}")
         return "\n".join(lines)
+
+
+def _call_gateway(cfg: CursorFlowConfig, task: str) -> str | None:
+    """Call configured OpenAI-compatible gateway (or provider) if key & URL are available."""
+    conn = get_connector(cfg.provider)
+    base_url = (cfg.custom_base_url or (conn.base_url if conn else "") or "").rstrip("/")
+    api_key = cfg.get_api_key(cfg.provider) or cfg.get_api_key("custom")
+    if not base_url:
+        return None
+    if not api_key and cfg.provider not in ("ollama", "lmstudio"):
+        return None
+
+    url = f"{base_url}/chat/completions"
+    payload = {
+        "model": cfg.model,
+        "messages": [
+            {
+                "role": "system",
+                "content": "You are CursorFlow, a concise desktop assistant. Reply in 1-2 short sentences with the exact action or answer.",
+            },
+            {"role": "user", "content": task},
+        ],
+        "max_tokens": 180,
+        "temperature": 0.2,
+    }
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            choices = data.get("choices") or []
+            if choices:
+                return (choices[0].get("message") or {}).get("content") or None
+    except (urllib.error.URLError, TimeoutError, ValueError, KeyError):
+        return None
+    return None
 
 
 class TaskRunner:
@@ -105,33 +162,52 @@ class TaskRunner:
                 return report
             emit("User approved action.")
 
-        overlay: CursorOverlay | None = None
-        if animate:
-            overlay = CursorOverlay(style=self.cfg.cursor_style)
+        overlay: CursorOverlay | None = CursorOverlay(style=self.cfg.cursor_style) if animate else None
+        action_summary = ""
         try:
             if overlay:
                 overlay.move_to(640, 320, label="LOADING", action="loading", animate=False)
-            emit("Loading liquid-bubble planner state")
-            if self._wait(0.25):
+            if self._wait(0.14):
                 return self._stopped(task, t0, verdict, steps)
 
-            if overlay:
-                overlay.move_to(720, 380, label="PLANNING", action="move")
-            emit(f"Executed in {self.cfg.mode} mode")
-            if self._wait(0.22):
-                return self._stopped(task, t0, verdict, steps)
+            # 1. Instant local URL / site open
+            m_open = _OPEN_SITE_RE.match(task.strip())
+            if m_open:
+                target = m_open.group(1).strip().strip("\"'")
+                low = target.lower()
+                url = KNOWN_SITES.get(low)
+                if not url:
+                    if low.startswith(("http://", "https://")):
+                        url = target
+                    elif "." in low and " " not in low:
+                        url = f"https://{target}"
+                    else:
+                        from urllib.parse import quote_plus
+
+                        url = f"https://www.google.com/search?q={quote_plus(target)}"
+                if self.cfg.mode != "dry-run":
+                    webbrowser.open(url)
+                    action_summary = f"Opened {url}"
+                else:
+                    action_summary = f"[dry-run] Would open {url}"
+                emit(action_summary)
+            else:
+                # 2. Try configured LLM gateway / provider
+                reply = _call_gateway(self.cfg, task)
+                if reply:
+                    action_summary = reply.strip()
+                    emit(f"Gateway ({self.cfg.provider}/{self.cfg.model}): {action_summary}")
+                else:
+                    action_summary = f"Planned '{task}' in {self.cfg.mode} mode."
+                    emit(action_summary)
 
             if overlay:
                 overlay.pulse("done", "DONE")
-                self._wait(0.35)
+                self._wait(0.28)
         finally:
             if overlay:
                 overlay.close()
 
-        summary = (
-            f"Completed '{task}' in {self.cfg.mode} mode. "
-            "Report copied and ready to share with Antigravity, ChatGPT, or Claude."
-        )
         emit("Report generated")
         report = TaskReport(
             task=task,
@@ -140,7 +216,7 @@ class TaskRunner:
             duration_ms=(time.perf_counter() - t0) * 1000,
             verdict=verdict,
             steps=steps,
-            summary=summary,
+            summary=action_summary,
         )
         self._reports.append(report)
         return report

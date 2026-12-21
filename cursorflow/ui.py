@@ -13,7 +13,7 @@ from PIL import Image, ImageTk
 from .config import CursorFlowConfig
 from .connectors import CONNECTORS, claude_code_command, mcp_snippet
 from .cursor import CANVAS_H, CANVAS_W, STYLES, render_cursor_sprite, run_demo
-from .discovery import connect_app_mcp, scan_ai_apps
+from .discovery import connect_all_detected, connect_app_mcp, scan_ai_apps
 from .emergency import DoubleEscMonitor
 from .runner import TaskRunner
 from .safety import Verdict
@@ -275,10 +275,10 @@ class CursorFlowApp:
         qrow.pack(fill="x", pady=(0, 14))
         for label, sample in (
             ("Demo Cursors", "__demo__"),
+            ("Open Floating Capsule", "__capsule__"),
             ("Copy Last Report", "__copy_report__"),
             ("Test Payment Guard", "click pay now checkout"),
             ("Test Delete Guard", "delete old project folder"),
-            ("Test Bad Link Block", "open javascript:alert(1)"),
         ):
             tk.Button(qrow, text=label, bg=SURFACE, fg=WHITE, activebackground=SURFACE_2, bd=0, font=("Segoe UI", 8), padx=10, pady=5, cursor="hand2", command=lambda s=sample: self._quick_action(s)).pack(side="left", padx=(0, 6))
 
@@ -297,7 +297,8 @@ class CursorFlowApp:
         top = tk.Frame(page, bg=BG, padx=26, pady=12)
         top.pack(fill="x")
         tk.Button(top, text="Scan Local AI Apps", bg=RED, fg=WHITE, activebackground=RED_DARK, bd=0, font=("Segoe UI Semibold", 9), padx=14, pady=6, cursor="hand2", command=self._grant_and_scan).pack(side="left", padx=(0, 8))
-        tk.Button(top, text="Connect Antigravity Now", bg=WHITE, fg=BG, bd=0, font=("Segoe UI Semibold", 9), padx=14, pady=6, cursor="hand2", command=lambda: self._do_connect("antigravity")).pack(side="left")
+        tk.Button(top, text="Connect Antigravity Now", bg=WHITE, fg=BG, bd=0, font=("Segoe UI Semibold", 9), padx=14, pady=6, cursor="hand2", command=lambda: self._do_connect("antigravity")).pack(side="left", padx=(0, 8))
+        tk.Button(top, text="Connect All Detected", bg=SURFACE, fg=WHITE, activebackground=SURFACE_2, bd=0, font=("Segoe UI Semibold", 9), padx=14, pady=6, cursor="hand2", command=self._do_connect_all).pack(side="left")
 
         wrap = tk.Frame(page, bg=BG, padx=26, pady=4)
         wrap.pack(fill="both", expand=True)
@@ -371,6 +372,19 @@ class CursorFlowApp:
         else:
             messagebox.showerror("Connection Failed", msg)
 
+    def _do_connect_all(self) -> None:
+        ok = messagebox.askyesno(
+            "Connect All Detected Apps?",
+            "Connect CursorFlow MCP to all detected MCP-capable apps on this PC?\n\nExisting JSON configs will be backed up to *.cursorflow.bak first.",
+        )
+        if not ok:
+            return
+        results = connect_all_detected()
+        lines = [f"• {name}: {msg}" for name, _ok, msg in results]
+        self._log("Connect All:\n" + "\n".join(lines))
+        self._refresh_discovery()
+        messagebox.showinfo("Auto-Connect Complete", "\n".join(lines) if lines else "No MCP-capable apps detected.")
+
     def _set_mode(self, mode: str) -> None:
         if mode == "live":
             ok = messagebox.askyesno("Enable Live Mode?", "Live mode allows real actions (still protected by Safety Guard and Esc ×2).\n\nSwitch to LIVE mode?", icon="warning")
@@ -392,6 +406,12 @@ class CursorFlowApp:
         if sample == "__demo__":
             self._log("Playing live animated cursor showcase...")
             threading.Thread(target=lambda: run_demo(self.cfg.cursor_style), daemon=True).start()
+            return
+        if sample == "__capsule__":
+            from .capsule import launch_capsule
+
+            self._log("Opening Floating Mic/Stop Capsule...")
+            threading.Thread(target=launch_capsule, daemon=True).start()
             return
         if sample == "__copy_report__":
             if self._last_report_md:

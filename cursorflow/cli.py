@@ -16,6 +16,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd")
 
     sub.add_parser("ui", help="launch the CursorFlow desktop app")
+    sub.add_parser("capsule", help="launch the floating oval Mic/Stop watermark capsule")
 
     demo = sub.add_parser("demo-cursor", help="flow every CursorFlow pointer animation on screen")
     demo.add_argument("--style", default="apple-black", choices=["apple-black", "stealth-white", "crimson-edge"])
@@ -39,6 +40,10 @@ def main(argv: list[str] | None = None) -> int:
         from .ui import launch_app
 
         return launch_app()
+    if cmd == "capsule":
+        from .capsule import launch_capsule
+
+        return launch_capsule()
     if cmd == "demo-cursor":
         from .cursor import run_demo
 
