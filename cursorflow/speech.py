@@ -1,10 +1,14 @@
 """Continuous zero-dependency Windows speech recognition via System.Speech.
 
-Runs a lightweight PowerShell helper using Windows' built-in
-``System.Speech.Recognition.SpeechRecognitionEngine`` in continuous
-``RecognizeMode::Multiple`` mode. It never auto-stops until ``stop()`` is called,
-and streams live mic amplitude (``LEVEL <0..100>``) plus recognized phrases
-(``TEXT <phrase>``) line-by-line over stdout.
+Uses a synchronous ``SpeechRecognitionEngine.Recognize(TimeSpan)`` loop inside
+Windows PowerShell 5.1 with a structured command grammar (never mixes in
+unweighted ``DictationGrammar``, which caused Windows SAPI to drop command
+matches and return empty results) and avoids ``add_SpeechRecognized`` event
+scriptblocks (which silently fail on background .NET threads in PS 5.1).
+
+Supports both live microphone input and ``wave_file=...`` virtual-voice input
+for deterministic end-to-end testing. Never auto-stops until ``stop()`` is
+called (or the virtual wave file reaches EOF).
 """
 
 from __future__ import annotations
@@ -15,71 +19,120 @@ import threading
 from typing import Callable
 
 _PS_SCRIPT = r"""
+param([string]$WaveFile = "")
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Speech
 $engine = New-Object System.Speech.Recognition.SpeechRecognitionEngine
 try {
-    $engine.SetInputToDefaultAudioDevice()
+    if ($WaveFile -and (Test-Path $WaveFile)) {
+        $engine.SetInputToWaveFile($WaveFile)
+    } else {
+        $engine.SetInputToDefaultAudioDevice()
+    }
 } catch {
     [Console]::Out.WriteLine("ERR no default microphone available")
     [Console]::Out.Flush()
     exit 1
 }
 
-# Boost accuracy on common CursorFlow voice commands + open dictation fallback.
-$choices = New-Object System.Speech.Recognition.Choices
-$choices.Add([string[]]@(
-    "open google", "open youtube", "open github", "open chatgpt",
-    "open claude", "open gemini", "open gmail", "open chrome",
-    "open edge", "open notepad", "open calculator", "open explorer",
-    "scroll down", "scroll up", "stop"
-))
-$gb = New-Object System.Speech.Recognition.GrammarBuilder($choices)
-$engine.LoadGrammar((New-Object System.Speech.Recognition.Grammar($gb)))
-$engine.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
+# Build a fast, high-accuracy structured command grammar (no conflicting DictationGrammar).
+$verbs = New-Object System.Speech.Recognition.Choices @("open", "launch", "start", "go to", "visit")
+$targets = New-Object System.Speech.Recognition.Choices @(
+    "google", "youtube", "github", "chatgpt", "claude", "gemini", "gmail",
+    "instagram", "spotify", "whatsapp", "netflix", "amazon", "reddit",
+    "maps", "drive", "twitter", "linkedin", "wikipedia", "openrouter",
+    "chrome", "google chrome", "edge", "microsoft edge", "firefox", "brave",
+    "notepad", "calculator", "explorer", "file explorer", "vs code",
+    "cursor", "claude desktop", "command prompt", "powershell", "paint",
+    "task manager", "terminal", "settings"
+)
+$preps = New-Object System.Speech.Recognition.Choices @("in", "on")
+$browsers = New-Object System.Speech.Recognition.Choices @("chrome", "google chrome", "edge", "microsoft edge", "firefox", "brave")
 
-$engine.add_AudioLevelUpdated({
-    param($s, $e)
-    [Console]::Out.WriteLine("LEVEL $($e.AudioLevel)")
-    [Console]::Out.Flush()
-})
-$engine.add_SpeechRecognized({
-    param($s, $e)
-    $txt = $e.Result.Text
-    if ($txt -and $e.Result.Confidence -ge 0.25) {
-        [Console]::Out.WriteLine("TEXT $txt")
-        [Console]::Out.Flush()
-    }
-})
+$openSimple = New-Object System.Speech.Recognition.GrammarBuilder
+$openSimple.Append($verbs)
+$openSimple.Append($targets)
 
-$engine.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple)
+$openInBrowser = New-Object System.Speech.Recognition.GrammarBuilder
+$openInBrowser.Append($verbs)
+$openInBrowser.Append($targets)
+$openInBrowser.Append($preps)
+$openInBrowser.Append($browsers)
+
+$quick = New-Object System.Speech.Recognition.Choices @(
+    "scroll down", "scroll up", "page down", "page up",
+    "copy", "paste", "undo", "save", "stop", "pause"
+)
+
+$all = New-Object System.Speech.Recognition.Choices
+$all.Add($openSimple)
+$all.Add($openInBrowser)
+$all.Add((New-Object System.Speech.Recognition.GrammarBuilder $quick))
+
+$grammar = New-Object System.Speech.Recognition.Grammar((New-Object System.Speech.Recognition.GrammarBuilder $all))
+$grammar.Name = "CursorFlowCommands"
+$engine.LoadGrammar($grammar)
+
+$engine.InitialSilenceTimeout = [TimeSpan]::Zero
+$engine.BabbleTimeout = [TimeSpan]::Zero
+$engine.EndSilenceTimeout = [TimeSpan]::FromMilliseconds(420)
+$engine.EndSilenceTimeoutAmbiguous = [TimeSpan]::FromMilliseconds(550)
+
 [Console]::Out.WriteLine("READY")
 [Console]::Out.Flush()
 
-# Stay alive continuously until parent closes stdin or sends STOP.
 while ($true) {
-    $line = [Console]::In.ReadLine()
-    if ($null -eq $line -or $line -eq "STOP") {
-        break
+    if ($WaveFile) {
+        try {
+            $res = $engine.Recognize([TimeSpan]::FromSeconds(6))
+        } catch {
+            break
+        }
+        if ($null -eq $res) {
+            break
+        }
+        if ($res.Text -and $res.Confidence -ge 0.30) {
+            [Console]::Out.WriteLine("TEXT $($res.Text)")
+            [Console]::Out.Flush()
+        }
+    } else {
+        $lvl = 0
+        try { $lvl = [int]$engine.AudioLevel } catch { $lvl = 0 }
+        [Console]::Out.WriteLine("LEVEL $lvl")
+        [Console]::Out.Flush()
+        try {
+            $res = $engine.Recognize([TimeSpan]::FromMilliseconds(450))
+        } catch {
+            Start-Sleep -Milliseconds 100
+            continue
+        }
+        if ($null -ne $res -and $res.Text -and $res.Confidence -ge 0.30) {
+            [Console]::Out.WriteLine("TEXT $($res.Text)")
+            [Console]::Out.Flush()
+        }
     }
 }
-$engine.RecognizeAsyncCancel()
 $engine.Dispose()
+[Console]::Out.WriteLine("DONE")
+[Console]::Out.Flush()
 """
 
 
 class ContinuousSpeechListener:
-    """Keeps listening continuously until ``stop()`` is called."""
+    """Keeps listening continuously until ``stop()`` is called (or WAV EOF)."""
 
     def __init__(
         self,
         on_text: Callable[[str], None],
         on_level: Callable[[float], None] | None = None,
         on_status: Callable[[str], None] | None = None,
+        *,
+        wave_file: str | None = None,
     ) -> None:
         self._on_text = on_text
         self._on_level = on_level
         self._on_status = on_status
+        self._wave_file = wave_file
         self._proc: subprocess.Popen[str] | None = None
         self._thread: threading.Thread | None = None
         self._stop_flag = threading.Event()
@@ -93,9 +146,13 @@ class ContinuousSpeechListener:
             return True
         self._stop_flag.clear()
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        script = _PS_SCRIPT
+        if self._wave_file:
+            escaped = self._wave_file.replace("'", "''")
+            script = f"$WaveFile = '{escaped}'\n" + script.replace('param([string]$WaveFile = "")', "")
         try:
             self._proc = subprocess.Popen(
-                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", _PS_SCRIPT],
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -114,6 +171,13 @@ class ContinuousSpeechListener:
         self._thread.start()
         return True
 
+    def wait(self, timeout: float | None = None) -> bool:
+        """Wait for the reader thread to finish (used with virtual wave files)."""
+        if self._thread is None:
+            return True
+        self._thread.join(timeout=timeout)
+        return not self._thread.is_alive()
+
     def _read_loop(self) -> None:
         proc = self._proc
         if proc is None or proc.stdout is None:
@@ -128,6 +192,8 @@ class ContinuousSpeechListener:
                 if line == "READY":
                     if self._on_status:
                         self._on_status("Listening")
+                elif line == "DONE":
+                    break
                 elif line.startswith("LEVEL "):
                     if self._on_level:
                         try:
@@ -151,12 +217,6 @@ class ContinuousSpeechListener:
         self._proc = None
         if proc is not None:
             try:
-                if proc.stdin:
-                    proc.stdin.write("STOP\n")
-                    proc.stdin.flush()
-            except Exception:
-                pass
-            try:
                 proc.terminate()
                 proc.wait(timeout=1.5)
             except Exception:
@@ -164,3 +224,5 @@ class ContinuousSpeechListener:
                     proc.kill()
                 except Exception:
                     pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=0.5)

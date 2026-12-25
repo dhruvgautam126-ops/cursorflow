@@ -126,7 +126,10 @@ _POLITE_PREFIX_RE = re.compile(
     r"^(?:please\s+|hey\s+cursor\s*flow[,\s]+|cursor\s*flow[,\s]+|can\s+you\s+|could\s+you\s+|go\s+ahead\s+and\s+|just\s+|now\s+)+",
     re.I,
 )
-_CHAIN_SPLIT_RE = re.compile(r"\s+(?:and\s+then|then|and\s+(?=(?:open|launch|start|search|go\s+to|visit)\b))\s*", re.I)
+_CHAIN_SPLIT_RE = re.compile(
+    r"(?:\s+(?:and\s+then|then)\s+|\s*[,;]\s+(?=(?:open|launch|start|search|go\s+to|visit)\b)|\s+and\s+(?=(?:open|launch|start|search|go\s+to|visit)\b))",
+    re.I,
+)
 _SEARCH_ON_IN_RE = re.compile(
     rf"^(?:search|find|look\s+up|play)\s+(.+?)\s+(?:on|in)\s+([a-zA-Z0-9 ._-]+?)(?:\s+(?:in|on|using|with)\s+({_BROWSER_NAMES_RX}))?$",
     re.I,

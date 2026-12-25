@@ -129,9 +129,11 @@ class FloatingCapsule:
             root.geometry(f"+{nx}+{ny}")
 
         def end_drag(_e):
-            self.cfg.capsule_x = int(root.winfo_x())
-            self.cfg.capsule_y = int(root.winfo_y())
-            self.cfg.save()
+            nx, ny = int(root.winfo_x()), int(root.winfo_y())
+            if nx != self.cfg.capsule_x or ny != self.cfg.capsule_y:
+                self.cfg.capsule_x = nx
+                self.cfg.capsule_y = ny
+                self.cfg.save()
 
         for widget in (pill,):
             widget.bind("<ButtonPress-1>", start_drag)
@@ -191,7 +193,7 @@ class FloatingCapsule:
         )
         stop_btn.pack(side="right", padx=(2, 1))
 
-        # Collapse / minimize-to-nub button
+        # Collapse / minimize-to-nub button (preserves exact button order on expand!)
         def toggle_collapse() -> None:
             self.collapsed = not self.collapsed
             if self.collapsed:
@@ -202,10 +204,12 @@ class FloatingCapsule:
                 root.geometry(f"{mini_w}x{mini_h}")
                 _apply_pill_region(hwnd, mini_w, mini_h, mini_h)
             else:
+                mini_btn.pack_forget()
                 mini_btn.configure(text="–")
-                close_btn.pack(side="right", padx=(2, 0))
-                stop_btn.pack(side="right", padx=(2, 1))
                 status_lbl.pack(side="left", padx=(0, 2))
+                stop_btn.pack(side="right", padx=(2, 1))
+                close_btn.pack(side="right", padx=(2, 0))
+                mini_btn.pack(side="right", padx=(1, 1))
                 root.geometry(f"{full_w}x{full_h}")
                 _apply_pill_region(hwnd, full_w, full_h, full_h)
             _keep_topmost(hwnd)
@@ -247,15 +251,16 @@ class FloatingCapsule:
 
             def _exec() -> None:
                 latest_cfg = CursorFlowConfig.load()
-                # If user clicked live mic in the floating capsule, allow safe actions directly
-                # (Safety Guard still blocks bad links & requires confirm for delete/payment!)
                 self.runner.cfg = latest_cfg
                 report = self.runner.execute(clean, animate=True)
                 if self.listening:
-                    tag = "Done" if report.status == "completed" else report.status.title()[:11]
-                    root.after(0, lambda: status_var.set(tag))
-                    root.after(900, lambda: status_var.set("Listening") if self.listening else None)
-                    root.after(900, lambda: status_lbl.configure(fg=BLUE_HI) if self.listening else None)
+                    if report.status == "completed":
+                        tag = "Dry OK" if latest_cfg.mode == "dry-run" else "Done"
+                    else:
+                        tag = report.status.title()[:11]
+                    root.after(0, lambda t=tag: status_var.set(t))
+                    root.after(950, lambda: status_var.set("Listening") if self.listening else None)
+                    root.after(950, lambda: status_lbl.configure(fg=BLUE_HI) if self.listening else None)
 
             threading.Thread(target=_exec, daemon=True).start()
 

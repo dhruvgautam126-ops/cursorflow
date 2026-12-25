@@ -166,3 +166,71 @@ def test_parse_command_natural_language():
     assert r.status == "completed"
     assert "youtube.com" in r.summary and "Chrome" in r.summary
     assert "google.com" in r.summary and "Edge" in r.summary
+
+    r_comma = runner.execute("open google, open youtube", animate=False)
+    assert r_comma.status == "completed"
+    assert "google.com" in r_comma.summary and "youtube.com" in r_comma.summary
+
+
+def test_virtual_voice_end_to_end(tmp_path):
+    """Generate a real virtual spoken WAV via Windows TTS and feed it through
+    ContinuousSpeechListener -> TaskRunner to prove voice commands work end-to-end.
+    """
+    import subprocess
+    import sys
+
+    if sys.platform != "win32":
+        return
+
+    from cursorflow.runner import TaskRunner
+    from cursorflow.speech import ContinuousSpeechListener
+
+    wav = tmp_path / "virtual_voice.wav"
+    tts_cmd = (
+        "Add-Type -AssemblyName System.Speech; "
+        f"$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        f"$s.SetOutputToWaveFile('{str(wav).replace(chr(39), chr(39)*2)}'); "
+        "$s.Speak('open YouTube in Chrome'); "
+        "$s.Dispose()"
+    )
+    subprocess.run(["powershell.exe", "-NoProfile", "-Command", tts_cmd], check=True, timeout=15)
+    assert wav.is_file() and wav.stat().st_size > 1000
+
+    heard: list[str] = []
+    statuses: list[str] = []
+    listener = ContinuousSpeechListener(
+        on_text=heard.append,
+        on_status=statuses.append,
+        wave_file=str(wav),
+    )
+    assert listener.start() is True
+    assert listener.wait(timeout=15) is True
+    listener.stop()
+
+    assert "Listening" in statuses
+    assert heard, f"expected virtual voice phrase, got statuses={statuses}"
+    joined = " ".join(heard).lower()
+    assert "youtube" in joined and "chrome" in joined, f"unexpected transcript: {heard}"
+
+    runner = TaskRunner(CursorFlowConfig(mode="dry-run"))
+    report = runner.execute(heard[0], animate=False)
+    assert report.status == "completed"
+    assert "youtube.com" in report.summary.lower() and "chrome" in report.summary.lower()
+
+
+def test_auto_connect_vscode_zed_and_corrupt_backup(tmp_path):
+    from cursorflow.discovery import connect_app_mcp
+
+    vs = tmp_path / "mcp.json"
+    ok, _ = connect_app_mcp("vscode", config_path=vs)
+    assert ok and "servers" in json.loads(vs.read_text(encoding="utf-8"))
+
+    zd = tmp_path / "settings.json"
+    ok, _ = connect_app_mcp("zed", config_path=zd)
+    assert ok and "context_servers" in json.loads(zd.read_text(encoding="utf-8"))
+
+    bad = tmp_path / "bad_claude.json"
+    bad.write_text("{not valid json", encoding="utf-8")
+    ok, msg = connect_app_mcp("claude-desktop", config_path=bad)
+    assert ok is False and "not valid JSON" in msg
+    assert (tmp_path / "bad_claude.json.cursorflow.bak").is_file()

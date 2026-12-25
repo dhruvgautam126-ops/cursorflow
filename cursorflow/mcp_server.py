@@ -56,7 +56,10 @@ def build_server():
     def cursorflow_observe() -> list:
         """Capture the current screen as a JPEG image plus screen dimensions and mode."""
         cfg = CursorFlowConfig.load()
-        b64, w, h = _capture_screen_b64()
+        try:
+            b64, w, h = _capture_screen_b64()
+        except Exception as exc:
+            return [TextContent(type="text", text=json.dumps({"error": f"Screen capture unavailable: {exc}", "mode": cfg.mode}))]
         meta = {"width": w, "height": h, "mode": cfg.mode, "cursor_style": cfg.cursor_style}
         return [
             TextContent(type="text", text=json.dumps(meta)),

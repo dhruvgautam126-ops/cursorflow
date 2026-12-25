@@ -683,6 +683,7 @@ class CursorOverlay:
             shown = False
             msg = wintypes.MSG()
             t0 = time.monotonic()
+            topmost_frame = 0
             while not self._stop.is_set():
                 while user32.PeekMessageW(ctypes.byref(msg), hwnd, 0, 0, 1):
                     user32.TranslateMessage(ctypes.byref(msg))
@@ -749,10 +750,13 @@ class CursorOverlay:
                         hwnd, screen_dc, ctypes.byref(pt_dst), ctypes.byref(size_obj),
                         mem_dc, ctypes.byref(pt_src), 0, ctypes.byref(blend), ULW_ALPHA,
                     )
-                    user32.SetWindowPos(
-                        hwnd, HWND_TOPMOST, ix - TIP_X, iy - TIP_Y, CANVAS_W, CANVAS_H,
-                        SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    )
+                    topmost_frame += 1
+                    if topmost_frame >= 15:
+                        topmost_frame = 0
+                        user32.SetWindowPos(
+                            hwnd, HWND_TOPMOST, ix - TIP_X, iy - TIP_Y, CANVAS_W, CANVAS_H,
+                            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        )
 
                 time.sleep(0.016 if (gliding or pulse_prog is not None or animated) else 0.035)
 
