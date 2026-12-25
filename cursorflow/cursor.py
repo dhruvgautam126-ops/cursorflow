@@ -68,10 +68,13 @@ CANVAS_W = 248
 CANVAS_H = 136
 TIP_X = 56
 TIP_Y = 52
-PULSE_DURATION_S = 0.56
-GLIDE_MIN_S = 0.14
-GLIDE_MAX_S = 0.40
-TRAIL_MAX = 7
+PULSE_DURATION_S = 0.44
+GLIDE_MIN_S = 0.08
+GLIDE_MAX_S = 0.24
+TRAIL_MAX = 6
+
+_SPRITE_CACHE: dict[tuple, bytes] = {}
+_SPRITE_CACHE_MAX = 128
 
 STYLES = ("apple-black", "stealth-white", "crimson-edge")
 ACTIONS = (
@@ -175,8 +178,9 @@ def _to_premul_bgra(img: Image.Image) -> bytes:
 
 
 def _ease_in_out_cubic(u: float) -> float:
+    """Snappy ease-out quint pacing for ultra-responsive cursor gliding."""
     u = max(0.0, min(1.0, u))
-    return 4 * u * u * u if u < 0.5 else 1 - ((-2 * u + 2) ** 3) / 2
+    return 1.0 - (1.0 - u) ** 4
 
 
 def bezier_control(sx: float, sy: float, tx: float, ty: float) -> tuple[float, float]:
@@ -408,7 +412,14 @@ def render_cursor_sprite(
     anim_phase: float = 0.0,
     trail_rel: tuple[tuple[float, float], ...] = (),
 ) -> bytes:
-    """Render a CursorFlow sprite to premultiplied BGRA bytes."""
+    """Render a CursorFlow sprite to premultiplied BGRA bytes (with LRU frame cache)."""
+    q_pulse = round(pulse_progress * 16) / 16 if pulse_progress is not None else None
+    q_phase = round((anim_phase % 1.0) * 16) / 16
+    cache_key = (label, action, style, q_pulse, q_phase, len(trail_rel)) if not trail_rel else None
+    if cache_key is not None:
+        cached = _SPRITE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
     ss = 2
     img = Image.new("RGBA", (CANVAS_W * ss, CANVAS_H * ss), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
@@ -492,7 +503,12 @@ def render_cursor_sprite(
     down = img.resize((CANVAS_W, CANVAS_H), Image.Resampling.LANCZOS)
     td = ImageDraw.Draw(down)
     td.text((px1 // ss + 16, py1 // ss + 3), tag, font=font_1x, fill=(*WHITE, 255))
-    return _to_premul_bgra(down)
+    raw = _to_premul_bgra(down)
+    if cache_key is not None:
+        if len(_SPRITE_CACHE) >= _SPRITE_CACHE_MAX:
+            _SPRITE_CACHE.clear()
+        _SPRITE_CACHE[cache_key] = raw
+    return raw
 
 
 class CursorOverlay:
@@ -547,7 +563,7 @@ class CursorOverlay:
                     self._ctrl_x, self._ctrl_y = bezier_control(self._x, self._y, tx, ty)
                     self._dst_x, self._dst_y = tx, ty
                     self._glide_t0 = now
-                    self._glide_dur = min(GLIDE_MAX_S, max(GLIDE_MIN_S, dist / 1400.0))
+                    self._glide_dur = min(GLIDE_MAX_S, max(GLIDE_MIN_S, dist / 2400.0))
                 else:
                     self._x, self._y = tx, ty
                     self._dst_x, self._dst_y = tx, ty

@@ -1,15 +1,16 @@
 """Local configuration for CursorFlow.
 
-API keys are NEVER hardcoded or written to the repository. Keys are read from
-standard environment variables first (e.g. ``GEMINI_API_KEY``, ``OPENAI_API_KEY``,
-``ANTHROPIC_API_KEY``, ``OPENROUTER_API_KEY``), with optional local overrides in
-``~/.config/cursorflow/config.json``.
+API keys are NEVER hardcoded or written to the repository or config.json.
+Keys are read from Windows User / process environment variables (e.g.
+``GEMINI_API_KEY``, ``OPENAI_API_KEY``, ``ANTHROPIC_API_KEY``,
+``OPENROUTER_API_KEY``, ``CURSORFLOW_API_KEY``).
 """
 
 from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -28,6 +29,38 @@ ENV_KEYS: dict[str, str] = {
 }
 
 
+def set_user_env_key(env_name: str, value: str) -> bool:
+    """Persist an API key in the current process and Windows HKCU\\Environment."""
+    clean = value.strip()
+    if not env_name or not clean:
+        return False
+    os.environ[env_name] = clean
+    if sys.platform != "win32":
+        return True
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment", 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, env_name, 0, winreg.REG_SZ, clean)
+        return True
+    except OSError:
+        return False
+
+
+def _read_user_env(env_name: str) -> str:
+    val = os.environ.get(env_name, "").strip()
+    if val or sys.platform != "win32":
+        return val
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment", 0, winreg.KEY_READ) as key:
+            reg_val, _kind = winreg.QueryValueEx(key, env_name)
+            return str(reg_val).strip()
+    except OSError:
+        return ""
+
+
 @dataclass
 class CursorFlowConfig:
     mode: str = "dry-run"
@@ -44,6 +77,8 @@ class CursorFlowConfig:
     fast_mode: bool = True
     onboarding_done: bool = False
     file_access_granted: bool = False
+    capsule_x: int | None = None
+    capsule_y: int | None = None
     connected_apps: list[str] = field(default_factory=lambda: ["antigravity"])
 
     def save(self, path: Path | None = None) -> Path:
@@ -70,20 +105,18 @@ class CursorFlowConfig:
         return cfg
 
     def env_key_name(self, provider: str | None = None) -> str | None:
-        return ENV_KEYS.get((provider or self.provider).lower())
+        return ENV_KEYS.get((provider or self.provider).lower(), "CURSORFLOW_API_KEY")
 
     def has_api_key(self, provider: str | None = None) -> bool:
         prov = (provider or self.provider).lower()
         if prov in ("ollama", "lmstudio"):
             return True
         name = self.env_key_name(prov)
-        if not name:
-            return False
-        return bool(os.environ.get(name, "").strip())
+        return bool(name and _read_user_env(name))
 
     def get_api_key(self, provider: str | None = None) -> str | None:
         name = self.env_key_name(provider)
         if not name:
             return None
-        val = os.environ.get(name, "").strip()
+        val = _read_user_env(name)
         return val or None

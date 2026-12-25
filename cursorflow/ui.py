@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -10,12 +13,12 @@ from tkinter import messagebox, ttk
 
 from PIL import Image, ImageTk
 
-from .config import CursorFlowConfig
-from .connectors import CONNECTORS, claude_code_command, mcp_snippet
+from .config import CursorFlowConfig, set_user_env_key
+from .connectors import CONNECTORS, ROOT_DIR, claude_code_command, mcp_snippet
 from .cursor import CANVAS_H, CANVAS_W, STYLES, render_cursor_sprite, run_demo
 from .discovery import connect_all_detected, connect_app_mcp, scan_ai_apps
 from .emergency import DoubleEscMonitor
-from .runner import TaskRunner
+from .runner import TaskRunner, test_gateway
 from .safety import Verdict
 
 # Monochrome Obsidian / White / Signal-Red Palette
@@ -266,7 +269,7 @@ class CursorFlowApp:
         comp.pack(fill="x", pady=(0, 12))
         self.cmd_entry = tk.Entry(comp, bg=SURFACE, fg=WHITE, insertbackground=RED, relief="flat", font=("Segoe UI", 11))
         self.cmd_entry.pack(side="left", fill="x", expand=True, padx=(4, 10))
-        self.cmd_entry.insert(0, "Check open workspace and summarize status")
+        self.cmd_entry.insert(0, "open YouTube in Chrome")
         self.cmd_entry.bind("<Return>", lambda _e: self._dispatch_command())
 
         tk.Button(comp, text="Run Task", bg=RED, fg=WHITE, activebackground=RED_DARK, bd=0, font=("Segoe UI Semibold", 9), padx=16, pady=6, cursor="hand2", command=self._dispatch_command).pack(side="right")
@@ -408,10 +411,23 @@ class CursorFlowApp:
             threading.Thread(target=lambda: run_demo(self.cfg.cursor_style), daemon=True).start()
             return
         if sample == "__capsule__":
-            from .capsule import launch_capsule
-
-            self._log("Opening Floating Mic/Stop Capsule...")
-            threading.Thread(target=launch_capsule, daemon=True).start()
+            self._log("Opening Wispr Flow–style floating Mic/Stop Capsule...")
+            py = Path(sys.executable)
+            pyw = py.with_name("pythonw.exe")
+            launcher = str(pyw if pyw.is_file() else py)
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(ROOT_DIR)
+            try:
+                subprocess.Popen(
+                    [launcher, "-m", "cursorflow.cli", "capsule"],
+                    env=env,
+                    cwd=str(ROOT_DIR),
+                    creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                )
+            except OSError as exc:
+                self._log(f"Failed to launch capsule: {exc}")
+                messagebox.showerror("Capsule Error", str(exc))
             return
         if sample == "__copy_report__":
             if self._last_report_md:
@@ -430,27 +446,47 @@ class CursorFlowApp:
         self.stop_badge_var.set("GUARD: ESC ×2 READY")
 
         def confirm_on_ui(verdict: Verdict, task: str) -> bool:
-            return messagebox.askyesno(
-                f"Confirm {verdict.category.title()} Action",
-                f"{verdict.reason}\n\nRequested action:\n  {task}\n\nAllow this action?",
-                icon="warning",
-            )
+            done = threading.Event()
+            box = {"ok": False}
 
-        report = self.runner.execute(
-            text,
-            animate=(self.cfg.mode != "dry-run"),
-            confirm_cb=confirm_on_ui,
-            log_cb=self._log,
-        )
-        self._last_report_md = report.format_markdown()
-        self._log(self._last_report_md)
-        if report.status == "blocked":
-            messagebox.showerror("Blocked by Safety Guard", report.summary)
-        elif report.status == "completed" and self._auto_copy_var.get():
-            self.root.clipboard_clear()
-            self.root.clipboard_append(self._last_report_md)
-            self.root.update_idletasks()
-            self._log("Report auto-copied to clipboard — ready to paste into Antigravity, ChatGPT, or Claude.")
+            def _ask() -> None:
+                box["ok"] = messagebox.askyesno(
+                    f"Confirm {verdict.category.title()} Action",
+                    f"{verdict.reason}\n\nRequested action:\n  {task}\n\nAllow this action?",
+                    icon="warning",
+                )
+                done.set()
+
+            self.root.after(0, _ask)
+            done.wait()
+            return box["ok"]
+
+        def log_async(msg: str) -> None:
+            self.root.after(0, lambda m=msg: self._log(m))
+
+        def _worker() -> None:
+            report = self.runner.execute(
+                text,
+                animate=(self.cfg.mode != "dry-run"),
+                confirm_cb=confirm_on_ui,
+                log_cb=log_async,
+            )
+            md = report.format_markdown()
+
+            def _finish() -> None:
+                self._last_report_md = md
+                self._log(md)
+                if report.status == "blocked":
+                    messagebox.showerror("Blocked by Safety Guard", report.summary)
+                elif report.status == "completed" and self._auto_copy_var.get():
+                    self.root.clipboard_clear()
+                    self.root.clipboard_append(md)
+                    self.root.update_idletasks()
+                    self._log("Report auto-copied to clipboard.")
+
+            self.root.after(0, _finish)
+
+        threading.Thread(target=_worker, name="cursorflow-task", daemon=True).start()
 
     def _build_cursors(self, parent: tk.Frame) -> tk.Frame:
         page = tk.Frame(parent, bg=BG)
@@ -564,30 +600,102 @@ class CursorFlowApp:
 
     def _build_settings(self, parent: tk.Frame) -> tk.Frame:
         page = tk.Frame(parent, bg=BG)
-        self._header(page, "Settings", "Default provider, model, and custom OpenAI-compatible gateway.")
-        body = tk.Frame(page, bg=BG, padx=26, pady=18)
+        self._header(page, "API Connector & Settings", "Connect any free or paid LLM API gateway (keys stay in Windows User Env — never saved to Git).")
+        body = tk.Frame(page, bg=BG, padx=26, pady=16)
         body.pack(fill="both", expand=True)
 
-        def row(label_text: str, default: str) -> tk.Entry:
+        # Quick provider preset chips
+        tk.Label(body, text="QUICK PRESETS", bg=BG, fg=MUTED, font=("Segoe UI Semibold", 8)).pack(anchor="w", pady=(0, 4))
+        presets = tk.Frame(body, bg=BG)
+        presets.pack(fill="x", pady=(0, 10))
+        for label, prov, model, url in (
+            ("Gemini", "gemini", "gemini-2.5-flash", "https://generativelanguage.googleapis.com/v1beta/openai"),
+            ("OpenRouter Free", "openrouter", "openrouter/auto", "https://openrouter.ai/api/v1"),
+            ("Groq Fast", "groq", "llama-3.3-70b-versatile", "https://api.groq.com/openai/v1"),
+            ("OpenAI", "openai", "gpt-4.1-mini", "https://api.openai.com/v1"),
+            ("Ollama Local", "ollama", "llama3.2", "http://127.0.0.1:11434/v1"),
+            ("Custom Gateway", "custom", "gpt-4o-mini", ""),
+        ):
+            tk.Button(
+                presets,
+                text=label,
+                bg=SURFACE,
+                fg=WHITE,
+                activebackground=SURFACE_2,
+                bd=0,
+                font=("Segoe UI Semibold", 8),
+                padx=10,
+                pady=5,
+                cursor="hand2",
+                command=lambda p=prov, m=model, u=url: self._apply_preset(p, m, u),
+            ).pack(side="left", padx=(0, 6))
+
+        def row(label_text: str, default: str, *, show: str = "") -> tk.Entry:
             tk.Label(body, text=label_text, bg=BG, fg=MUTED, font=("Segoe UI Semibold", 9)).pack(anchor="w", pady=(8, 3))
-            e = tk.Entry(body, bg=SURFACE, fg=WHITE, insertbackground=RED, relief="flat", highlightbackground=BORDER, highlightthickness=1, font=("Segoe UI", 10))
+            e = tk.Entry(body, bg=SURFACE, fg=WHITE, insertbackground=RED, relief="flat", highlightbackground=BORDER, highlightthickness=1, font=("Segoe UI", 10), show=show)
             e.pack(fill="x", ipady=5)
             e.insert(0, default)
             return e
 
-        self._prov_e = row("Default Provider", self.cfg.provider)
-        self._model_e = row("Default Model", self.cfg.model)
-        self._url_e = row("Custom Gateway Base URL (optional)", self.cfg.custom_base_url)
-        tk.Button(body, text="Save Settings", bg=RED, fg=WHITE, activebackground=RED_DARK, bd=0, font=("Segoe UI Semibold", 9), padx=18, pady=7, cursor="hand2", command=self._save_settings).pack(anchor="w", pady=(16, 0))
+        self._prov_e = row("Provider ID (gemini, openrouter, groq, openai, anthropic, ollama, custom)", self.cfg.provider)
+        self._model_e = row("Model Name", self.cfg.model)
+        self._url_e = row("Gateway Base URL (OpenAI-compatible /v1)", self.cfg.custom_base_url)
+        key_hint = self.cfg.env_key_name(self.cfg.provider) or "CURSORFLOW_API_KEY"
+        key_status = "key set in env" if self.cfg.has_api_key(self.cfg.provider) else "missing"
+        self._key_e = row(f"API Key (stored safely in {key_hint} — currently {key_status})", "", show="•")
+
+        btn_row = tk.Frame(body, bg=BG)
+        btn_row.pack(fill="x", pady=(16, 8))
+        tk.Button(btn_row, text="Save & Connect API", bg=RED, fg=WHITE, activebackground=RED_DARK, bd=0, font=("Segoe UI Semibold", 9), padx=18, pady=7, cursor="hand2", command=self._save_settings).pack(side="left", padx=(0, 8))
+        tk.Button(btn_row, text="Test Connection (ms)", bg=WHITE, fg=BG, bd=0, font=("Segoe UI Semibold", 9), padx=16, pady=7, cursor="hand2", command=self._test_api).pack(side="left")
+
+        self._api_status_var = tk.StringVar(value=f"Status: {key_hint} is {key_status}.")
+        tk.Label(body, textvariable=self._api_status_var, bg=BG, fg=MUTED, font=("Consolas", 9), anchor="w", wraplength=700, justify="left").pack(anchor="w", pady=(8, 0))
         return page
+
+    def _apply_preset(self, prov: str, model: str, url: str) -> None:
+        self._prov_e.delete(0, "end")
+        self._prov_e.insert(0, prov)
+        self._model_e.delete(0, "end")
+        self._model_e.insert(0, model)
+        self._url_e.delete(0, "end")
+        self._url_e.insert(0, url)
+        self._api_status_var.set(f"Preset loaded: {prov} / {model}. Paste your key if needed, then Save & Test.")
 
     def _save_settings(self) -> None:
         self.cfg.provider = self._prov_e.get().strip() or "gemini"
         self.cfg.model = self._model_e.get().strip() or "gemini-2.5-flash"
         self.cfg.custom_base_url = self._url_e.get().strip()
         self.cfg.save()
-        self._log(f"Saved settings: provider={self.cfg.provider}, model={self.cfg.model}")
-        messagebox.showinfo("Saved", "CursorFlow settings saved.")
+        new_key = self._key_e.get().strip()
+        if new_key:
+            env_name = self.cfg.env_key_name(self.cfg.provider) or "CURSORFLOW_API_KEY"
+            saved_env = set_user_env_key(env_name, new_key)
+            self._key_e.delete(0, "end")
+            note = f"Saved key to {env_name}." if saved_env else f"Could not save {env_name}."
+        else:
+            note = "Settings saved."
+        self._api_status_var.set(note)
+        self._log(f"Saved settings: provider={self.cfg.provider}, model={self.cfg.model} ({note})")
+        messagebox.showinfo("Saved", f"CursorFlow settings saved.\n{note}")
+
+    def _test_api(self) -> None:
+        self.cfg.provider = self._prov_e.get().strip() or "gemini"
+        self.cfg.model = self._model_e.get().strip() or "gemini-2.5-flash"
+        self.cfg.custom_base_url = self._url_e.get().strip()
+        new_key = self._key_e.get().strip()
+        if new_key:
+            env_name = self.cfg.env_key_name(self.cfg.provider) or "CURSORFLOW_API_KEY"
+            set_user_env_key(env_name, new_key)
+            self._key_e.delete(0, "end")
+        self._api_status_var.set("Testing connection...")
+
+        def _ping() -> None:
+            ok, msg, _ms = test_gateway(self.cfg)
+            self.root.after(0, lambda: self._api_status_var.set(("OK — " if ok else "ERROR — ") + msg))
+            self.root.after(0, lambda: self._log("API Test: " + msg))
+
+        threading.Thread(target=_ping, daemon=True).start()
 
     def run(self) -> int:
         self.root.mainloop()

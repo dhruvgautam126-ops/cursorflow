@@ -137,3 +137,32 @@ def test_capsule_and_speech_imports_without_optional_deps():
     assert cap.listening is False
     listener = ContinuousSpeechListener(on_text=lambda _t: None)
     assert listener is not None
+
+
+def test_parse_command_natural_language():
+    from cursorflow.runner import TaskRunner, parse_command
+
+    p1 = parse_command("open YouTube in Chrome")
+    assert p1.kind == "open_url"
+    assert p1.target == "https://www.youtube.com"
+    assert p1.browser and p1.browser.lower() == "chrome"
+
+    p2 = parse_command("search lo-fi music on youtube in edge")
+    assert p2.kind == "search"
+    assert "youtube.com/results?search_query=lo-fi+music" in p2.target
+    assert p2.browser and p2.browser.lower() == "edge"
+
+    p3 = parse_command("please open github.com on firefox")
+    assert p3.kind == "open_url"
+    assert p3.target == "https://github.com"
+    assert p3.browser and p3.browser.lower() == "firefox"
+
+    p4 = parse_command("open notepad")
+    assert p4.kind == "open_app"
+    assert p4.target.lower() == "notepad"
+
+    runner = TaskRunner(CursorFlowConfig(mode="dry-run"))
+    r = runner.execute("open YouTube in Chrome and open Google in Edge", animate=False)
+    assert r.status == "completed"
+    assert "youtube.com" in r.summary and "Chrome" in r.summary
+    assert "google.com" in r.summary and "Edge" in r.summary
