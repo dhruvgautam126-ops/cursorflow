@@ -609,12 +609,12 @@ class CursorFlowApp:
         presets = tk.Frame(body, bg=BG)
         presets.pack(fill="x", pady=(0, 10))
         for label, prov, model, url in (
+            ("FreeLLMAPI (Local)", "custom", "auto", "http://127.0.0.1:31415/v1"),
             ("Gemini", "gemini", "gemini-2.5-flash", "https://generativelanguage.googleapis.com/v1beta/openai"),
             ("OpenRouter Free", "openrouter", "openrouter/auto", "https://openrouter.ai/api/v1"),
             ("Groq Fast", "groq", "llama-3.3-70b-versatile", "https://api.groq.com/openai/v1"),
             ("OpenAI", "openai", "gpt-4.1-mini", "https://api.openai.com/v1"),
             ("Ollama Local", "ollama", "llama3.2", "http://127.0.0.1:11434/v1"),
-            ("Custom Gateway", "custom", "gpt-4o-mini", ""),
         ):
             tk.Button(
                 presets,
