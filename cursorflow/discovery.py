@@ -97,6 +97,32 @@ def _packages_index() -> list[str]:
         return []
 
 
+def _zed_entry() -> dict:
+    """Zed context_servers uses {"command": {"path": ..., "args": [...], "env": {...}}}."""
+    return {
+        "command": {
+            "path": _python_exe(),
+            "args": ["-m", "cursorflow.cli", "mcp"],
+            "env": {"PYTHONPATH": str(ROOT_DIR)},
+        }
+    }
+
+
+def _claude_msix_configs() -> list[Path]:
+    """Find Windows Store (MSIX) Claude Desktop config paths when installed."""
+    pkg_root = LOCALAPPDATA / "Packages"
+    if not pkg_root.is_dir():
+        return []
+    out: list[Path] = []
+    try:
+        for p in pkg_root.glob("Claude_*"):
+            if p.is_dir():
+                out.append(p / "LocalCache" / "Roaming" / "Claude" / "claude_desktop_config.json")
+    except OSError:
+        pass
+    return out
+
+
 def _app_specs() -> list[tuple[str, str, Path, list[Path], list[str], str]]:
     """(id, name, config_path, install_markers, shortcut_or_pkg_keywords, kind)"""
     return [
@@ -325,13 +351,30 @@ def connect_app_mcp(app_id: str, config_path: Path | None = None) -> tuple[bool,
 
     entry = _server_entry()
     if app_id == "zed":
-        data.setdefault("context_servers", {})["cursorflow"] = {"command": entry}
+        data.setdefault("context_servers", {})["cursorflow"] = _zed_entry()
     elif app_id == "vscode":
         data.setdefault("servers", {})["cursorflow"] = {"type": "stdio", **entry}
     else:
         data.setdefault("mcpServers", {})["cursorflow"] = entry
 
     target.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    # Mirror Claude Desktop config into any MSIX (Windows Store) package container.
+    if app_id == "claude-desktop" and config_path is None:
+        for msix_cfg in _claude_msix_configs():
+            msix_cfg.parent.mkdir(parents=True, exist_ok=True)
+            mdata: dict = {}
+            if msix_cfg.is_file():
+                shutil.copy2(msix_cfg, msix_cfg.with_suffix(msix_cfg.suffix + ".cursorflow.bak"))
+                try:
+                    loaded = json.loads(msix_cfg.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        mdata = loaded
+                except (OSError, ValueError):
+                    continue
+            mdata.setdefault("mcpServers", {})["cursorflow"] = entry
+            msix_cfg.write_text(json.dumps(mdata, indent=2), encoding="utf-8")
+
     return True, f"Connected CursorFlow MCP to {name} ({target})"
 
 

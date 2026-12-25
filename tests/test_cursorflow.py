@@ -227,7 +227,9 @@ def test_auto_connect_vscode_zed_and_corrupt_backup(tmp_path):
 
     zd = tmp_path / "settings.json"
     ok, _ = connect_app_mcp("zed", config_path=zd)
-    assert ok and "context_servers" in json.loads(zd.read_text(encoding="utf-8"))
+    assert ok
+    zed_data = json.loads(zd.read_text(encoding="utf-8"))
+    assert "path" in zed_data["context_servers"]["cursorflow"]["command"]
 
     bad = tmp_path / "bad_claude.json"
     bad.write_text("{not valid json", encoding="utf-8")

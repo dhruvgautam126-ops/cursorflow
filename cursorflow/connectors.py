@@ -69,7 +69,8 @@ def mcp_snippet(connector_id: str | None = None) -> str:
         },
     }
     if connector_id == "zed":
-        return json.dumps({"context_servers": {"cursorflow": {"command": server}}}, indent=2)
+        zed_cmd = {"path": py, "args": server["args"], "env": server["env"]}
+        return json.dumps({"context_servers": {"cursorflow": {"command": zed_cmd}}}, indent=2)
     if connector_id == "vscode":
         return json.dumps({"servers": {"cursorflow": {"type": "stdio", **server}}}, indent=2)
     return json.dumps({"mcpServers": {"cursorflow": server}}, indent=2)
