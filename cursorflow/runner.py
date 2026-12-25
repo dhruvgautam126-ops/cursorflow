@@ -1,23 +1,32 @@
-"""CursorFlow task runner with instant actions, custom LLM gateway, Safety Guard, and report-back."""
+"""CursorFlow task runner with instant site/app actions, custom LLM gateway, Safety Guard, and report-back."""
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import subprocess
 import threading
 import time
 import urllib.error
 import urllib.request
 import webbrowser
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable
+from urllib.parse import quote_plus
 
 from .config import CursorFlowConfig
 from .connectors import get_connector
 from .cursor import CursorOverlay
 from .safety import Verdict, evaluate_action
 
-_OPEN_SITE_RE = re.compile(r"^(?:open|go\s+to|visit|search)\s+(.+)$", re.I)
+_OPEN_CMD_RE = re.compile(
+    r"^(?:open|launch|start|go\s+to|visit)\s+(.+?)(?:\s+from\s+(?:my\s+)?(?:desktop|pc|computer))?\s*$",
+    re.I,
+)
+_SEARCH_CMD_RE = re.compile(r"^(?:search(?:\s+for|\s+google\s+for)?|google)\s+(.+)$", re.I)
 
 KNOWN_SITES = {
     "google": "https://www.google.com",
@@ -28,7 +37,50 @@ KNOWN_SITES = {
     "gemini": "https://gemini.google.com",
     "gmail": "https://mail.google.com",
     "reddit": "https://www.reddit.com",
+    "maps": "https://maps.google.com",
+    "drive": "https://drive.google.com",
+    "openrouter": "https://openrouter.ai",
 }
+
+# Common Windows desktop apps mapped to executable name or known path.
+KNOWN_APPS = {
+    "chrome": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    "google chrome": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    "firefox": r"C:\Program Files\Mozilla Firefox\firefox.exe",
+    "microsoft edge": r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    "edge": r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    "notepad": "notepad.exe",
+    "calculator": "calc.exe",
+    "calc": "calc.exe",
+    "cmd": "cmd.exe",
+    "command prompt": "cmd.exe",
+    "powershell": "powershell.exe",
+    "explorer": "explorer.exe",
+    "file explorer": "explorer.exe",
+    "paint": "mspaint.exe",
+    "task manager": "taskmgr.exe",
+    "taskmgr": "taskmgr.exe",
+    "vs code": r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe",
+    "vscode": r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe",
+    "cursor": r"%LOCALAPPDATA%\Programs\cursor\Cursor.exe",
+    "claude desktop": r"%LOCALAPPDATA%\Programs\Claude\claude.exe",
+}
+
+
+def _find_app_exe(app_name: str) -> str | None:
+    """Locate an executable only in KNOWN_APPS or PATH (never blind-runs arbitrary strings)."""
+    low = app_name.strip().strip(" .\"'").lower()
+    if not low or low in KNOWN_SITES:
+        return None
+    direct = KNOWN_APPS.get(low)
+    if direct:
+        expanded = os.path.expandvars(direct)
+        if Path(expanded).is_file():
+            return expanded
+        found = shutil.which(expanded)
+        if found:
+            return found
+    return None
 
 
 @dataclass
@@ -94,6 +146,18 @@ def _call_gateway(cfg: CursorFlowConfig, task: str) -> str | None:
     except (urllib.error.URLError, TimeoutError, ValueError, KeyError):
         return None
     return None
+
+
+def _resolve_url(target: str) -> str:
+    clean = target.strip().strip("\"' .")
+    low = clean.lower()
+    if low in KNOWN_SITES:
+        return KNOWN_SITES[low]
+    if low.startswith(("http://", "https://")):
+        return clean
+    if "." in low and " " not in low:
+        return f"https://{clean}"
+    return f"https://www.google.com/search?q={quote_plus(clean)}"
 
 
 class TaskRunner:
@@ -170,35 +234,53 @@ class TaskRunner:
             if self._wait(0.14):
                 return self._stopped(task, t0, verdict, steps)
 
-            # 1. Instant local URL / site open
-            m_open = _OPEN_SITE_RE.match(task.strip())
-            if m_open:
-                target = m_open.group(1).strip().strip("\"'")
-                low = target.lower()
-                url = KNOWN_SITES.get(low)
-                if not url:
-                    if low.startswith(("http://", "https://")):
-                        url = target
-                    elif "." in low and " " not in low:
-                        url = f"https://{target}"
-                    else:
-                        from urllib.parse import quote_plus
+            clean_task = task.strip()
+            m_search = _SEARCH_CMD_RE.match(clean_task)
+            m_open = _OPEN_CMD_RE.match(clean_task)
 
-                        url = f"https://www.google.com/search?q={quote_plus(target)}"
+            if m_search:
+                query = m_search.group(1).strip().strip("\"'")
+                url = f"https://www.google.com/search?q={quote_plus(query)}"
                 if self.cfg.mode != "dry-run":
                     webbrowser.open(url)
-                    action_summary = f"Opened {url}"
+                    action_summary = f"Searched {url}"
                 else:
-                    action_summary = f"[dry-run] Would open {url}"
+                    action_summary = f"[dry-run] Would search {url}"
+                emit(action_summary)
+            elif m_open:
+                target = m_open.group(1).strip().strip("\"'")
+                # Check known desktop apps first (never shadows KNOWN_SITES like google/youtube)
+                exe_path = _find_app_exe(target)
+                if exe_path is not None:
+                    if self.cfg.mode != "dry-run":
+                        try:
+                            subprocess.Popen(
+                                [exe_path],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
+                                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                            )
+                            action_summary = f"Opened app {target}"
+                        except OSError as exc:
+                            action_summary = f"Failed to open {target}: {exc}"
+                    else:
+                        action_summary = f"[dry-run] Would open app {target}"
+                else:
+                    url = _resolve_url(target)
+                    if self.cfg.mode != "dry-run":
+                        webbrowser.open(url)
+                        action_summary = f"Opened {url}"
+                    else:
+                        action_summary = f"[dry-run] Would open {url}"
                 emit(action_summary)
             else:
-                # 2. Try configured LLM gateway / provider
-                reply = _call_gateway(self.cfg, task)
+                reply = _call_gateway(self.cfg, clean_task)
                 if reply:
                     action_summary = reply.strip()
                     emit(f"Gateway ({self.cfg.provider}/{self.cfg.model}): {action_summary}")
                 else:
-                    action_summary = f"Planned '{task}' in {self.cfg.mode} mode."
+                    action_summary = f"Planned '{clean_task}' in {self.cfg.mode} mode."
                     emit(action_summary)
 
             if overlay:

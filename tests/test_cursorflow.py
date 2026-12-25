@@ -103,3 +103,37 @@ def test_auto_connect_creates_backup_and_plugin(tmp_path):
     assert (tmp_path / "claude_desktop_config.json.cursorflow.bak").is_file()
     merged = json.loads(claude_cfg.read_text(encoding="utf-8"))
     assert "other" in merged["mcpServers"] and "cursorflow" in merged["mcpServers"]
+    assert "pythonw.exe" not in merged["mcpServers"]["cursorflow"]["command"].lower()
+
+
+def test_runner_instant_sites_and_apps():
+    from cursorflow.runner import TaskRunner
+
+    cfg = CursorFlowConfig(mode="dry-run")
+    runner = TaskRunner(cfg)
+
+    r_google = runner.execute("open google", animate=False)
+    assert r_google.status == "completed"
+    assert "https://www.google.com" in r_google.summary
+
+    r_yt = runner.execute("open youtube", animate=False)
+    assert r_yt.status == "completed"
+    assert "https://www.youtube.com" in r_yt.summary
+
+    r_search = runner.execute("search python tutorials", animate=False)
+    assert r_search.status == "completed"
+    assert "google.com/search?q=python+tutorials" in r_search.summary
+
+    r_np = runner.execute("open notepad", animate=False)
+    assert r_np.status == "completed"
+    assert "notepad" in r_np.summary.lower()
+
+
+def test_capsule_and_speech_imports_without_optional_deps():
+    from cursorflow.capsule import FloatingCapsule
+    from cursorflow.speech import ContinuousSpeechListener
+
+    cap = FloatingCapsule(CursorFlowConfig())
+    assert cap.listening is False
+    listener = ContinuousSpeechListener(on_text=lambda _t: None)
+    assert listener is not None
