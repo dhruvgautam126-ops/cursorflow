@@ -234,3 +234,38 @@ def test_auto_connect_vscode_zed_and_corrupt_backup(tmp_path):
     ok, msg = connect_app_mcp("claude-desktop", config_path=bad)
     assert ok is False and "not valid JSON" in msg
     assert (tmp_path / "bad_claude.json.cursorflow.bak").is_file()
+
+
+def test_action_engine_and_youtube_play_parser():
+    from cursorflow.actions import ActionExecutor, parse_action_line
+    from cursorflow.runner import TaskRunner, parse_command
+
+    ex = ActionExecutor(dry_run=True)
+    for line in (
+        "click 420 310",
+        "double 100 200",
+        "right_click 50 60",
+        "move 300 400",
+        "drag 10 20 300 400",
+        "scroll down 5",
+        'type "hello world"',
+        "press ctrl+t",
+        "hold w 450",
+        "wait 100",
+        'done "finished"',
+    ):
+        cmd = parse_action_line(line)
+        assert cmd is not None, f"failed to parse: {line}"
+        out = ex.execute(cmd)
+        assert out.startswith("[dry-run]")
+
+    p_play = parse_command("play Samay Raina Indias Got Latent Season 2 on youtube in chrome")
+    assert p_play.kind == "play_youtube"
+    assert p_play.browser and p_play.browser.lower() == "chrome"
+    assert "samay raina" in p_play.query.lower()
+
+    r = TaskRunner(CursorFlowConfig(mode="dry-run")).execute(
+        "play latest episode on youtube in chrome", animate=False
+    )
+    assert r.status == "completed"
+    assert "play" in r.summary.lower() and "chrome" in r.summary.lower()

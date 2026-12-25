@@ -17,6 +17,10 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("ui", help="launch the CursorFlow desktop app")
     sub.add_parser("capsule", help="launch the floating oval Mic/Stop watermark capsule")
+    ag = sub.add_parser("agent", help="run the vision-action desktop agent loop")
+    ag.add_argument("goal", help="goal to complete on screen")
+    ag.add_argument("--mode", default="dry-run", choices=["dry-run", "guide", "live"])
+    ag.add_argument("--max-steps", type=int, default=8)
 
     demo = sub.add_parser("demo-cursor", help="flow every CursorFlow pointer animation on screen")
     demo.add_argument("--style", default="apple-black", choices=["apple-black", "stealth-white", "crimson-edge"])
@@ -44,6 +48,14 @@ def main(argv: list[str] | None = None) -> int:
         from .capsule import launch_capsule
 
         return launch_capsule()
+    if cmd == "agent":
+        from .agent import run_agent
+
+        cfg = CursorFlowConfig.load()
+        cfg.mode = args.mode
+        res = run_agent(args.goal, cfg, max_steps=args.max_steps, log_cb=print)
+        print(f"STATUS: {res.status} ({res.turns} turns, {res.duration_ms:.0f} ms) -- {res.summary}")
+        return 0 if res.status == "done" else 1
     if cmd == "demo-cursor":
         from .cursor import run_demo
 

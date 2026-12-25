@@ -93,6 +93,51 @@ def build_server():
         }
 
     @m.tool()
+    def cursorflow_act(lines: list[str], mode: str = "dry-run") -> dict:
+        """Execute validated desktop action lines (click, double, right_click, drag, scroll, type, press, hold, wait) through Safety Guard."""
+        from .actions import ActionExecutor, parse_action_line
+        from .cursor import CursorOverlay
+
+        cfg = CursorFlowConfig.load()
+        if mode in ("dry-run", "guide", "live"):
+            cfg.mode = mode
+        dry_run = cfg.mode == "dry-run"
+        overlay = CursorOverlay(style=cfg.cursor_style)
+        executor = ActionExecutor(dry_run=dry_run, overlay=overlay)
+        results: list[str] = []
+        try:
+            for ln in lines:
+                verdict = evaluate_action(ln, cfg)
+                if verdict.decision in ("block", "confirm"):
+                    results.append(f"{verdict.decision.upper()} ({verdict.category}): {ln}")
+                    break
+                cmd = parse_action_line(ln)
+                if cmd is None:
+                    results.append(f"IGNORED (invalid): {ln}")
+                    continue
+                results.append(executor.execute(cmd))
+        finally:
+            overlay.close()
+        return {"mode": cfg.mode, "results": results}
+
+    @m.tool()
+    def cursorflow_run_agent(goal: str, mode: str = "dry-run", max_steps: int = 8) -> dict:
+        """Run the vision-action agent loop using the configured LLM gateway to achieve a desktop goal."""
+        from .agent import run_agent
+
+        cfg = CursorFlowConfig.load()
+        if mode in ("dry-run", "guide", "live"):
+            cfg.mode = mode
+        res = run_agent(goal, cfg, max_steps=max(1, min(20, max_steps)))
+        return {
+            "status": res.status,
+            "turns": res.turns,
+            "duration_ms": round(res.duration_ms, 1),
+            "actions": res.actions,
+            "summary": res.summary,
+        }
+
+    @m.tool()
     def cursorflow_auto_connect(app_id: str = "antigravity") -> dict:
         """Auto-connect CursorFlow MCP to an installed AI app (with .bak backup) or scan all."""
         if app_id == "scan":

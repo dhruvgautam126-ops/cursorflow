@@ -130,8 +130,12 @@ _CHAIN_SPLIT_RE = re.compile(
     r"(?:\s+(?:and\s+then|then)\s+|\s*[,;]\s+(?=(?:open|launch|start|search|go\s+to|visit)\b)|\s+and\s+(?=(?:open|launch|start|search|go\s+to|visit)\b))",
     re.I,
 )
+_PLAY_RE = re.compile(
+    rf"^play\s+(.+?)(?:\s+(?:on|in)\s+(?:youtube|yt))?(?:\s+(?:in|on|using|with)\s+({_BROWSER_NAMES_RX}))?$",
+    re.I,
+)
 _SEARCH_ON_IN_RE = re.compile(
-    rf"^(?:search|find|look\s+up|play)\s+(.+?)\s+(?:on|in)\s+([a-zA-Z0-9 ._-]+?)(?:\s+(?:in|on|using|with)\s+({_BROWSER_NAMES_RX}))?$",
+    rf"^(?:search|find|look\s+up)\s+(.+?)\s+(?:on|in)\s+([a-zA-Z0-9 ._-]+?)(?:\s+(?:in|on|using|with)\s+({_BROWSER_NAMES_RX}))?$",
     re.I,
 )
 _SEARCH_SIMPLE_RE = re.compile(
@@ -244,21 +248,59 @@ def _open_url(url: str, browser: str | None = None) -> tuple[bool, str]:
     return True, note
 
 
+def resolve_youtube_video_url(query: str, timeout_s: float = 6.0) -> str:
+    """Resolve a YouTube query to the top matching watch URL, falling back to search results."""
+    search_url = SEARCH_TEMPLATES["youtube"].format(q=quote_plus(query))
+    req = urllib.request.Request(
+        search_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            html = resp.read(1_500_000).decode("utf-8", errors="ignore")
+        # Prefer the first primary videoRenderer videoId so the top episode plays directly.
+        m = re.search(r'"videoRenderer"\s*:\s*\{\s*"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"', html)
+        if not m:
+            m = re.search(r'"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"', html)
+        if m:
+            return f"https://www.youtube.com/watch?v={m.group(1)}"
+    except (urllib.error.URLError, TimeoutError, OSError):
+        pass
+    return search_url
+
+
 @dataclass(frozen=True)
 class ParsedCommand:
-    kind: str  # "open_url" | "open_app" | "search" | "llm"
+    kind: str  # "open_url" | "open_app" | "search" | "play_youtube" | "llm"
     target: str = ""
     query: str = ""
     browser: str | None = None
 
 
 def parse_command(text: str) -> ParsedCommand:
-    """Parse natural-language commands like 'open YouTube in Chrome' cleanly."""
+    """Parse natural-language commands like 'open YouTube in Chrome' or 'play <video>' cleanly."""
     clean = _POLITE_PREFIX_RE.sub("", (text or "").strip()).strip().rstrip(".!")
     if not clean:
         return ParsedCommand("llm", target="")
 
-    # 1. "open Chrome and go to YouTube" / "use Edge to open GitHub"
+    # 1. "play <video> [on youtube] [in chrome]" -> resolves directly to top /watch?v=... URL
+    m_play = _PLAY_RE.match(clean)
+    if m_play:
+        query = m_play.group(1).strip().strip("\"'")
+        browser = m_play.group(2).strip() if m_play.group(2) else None
+        # Strip trailing "on youtube" if regex didn't separate it from browser
+        query = re.sub(r"\s+(?:on|in)\s+(?:youtube|yt)$", "", query, flags=re.I).strip()
+        return ParsedCommand(
+            "play_youtube",
+            target=SEARCH_TEMPLATES["youtube"].format(q=quote_plus(query)),
+            query=query,
+            browser=browser,
+        )
+
+    # 2. "open Chrome and go to YouTube" / "use Edge to open GitHub"
     m_bf = _BROWSER_FIRST_RE.match(clean)
     if m_bf:
         browser, dest = m_bf.group(1).strip(), m_bf.group(2).strip()
@@ -478,7 +520,16 @@ class TaskRunner:
                 if self.stop_event.is_set():
                     return self._stopped(task, t0, verdict, steps)
                 parsed = parse_command(part)
-                if parsed.kind in ("open_url", "search"):
+                if parsed.kind == "play_youtube":
+                    if self.cfg.mode != "dry-run":
+                        watch_url = resolve_youtube_video_url(parsed.query)
+                        _ok, msg = _open_url(watch_url, browser=parsed.browser)
+                        summaries.append(msg)
+                    else:
+                        btxt = f" in {parsed.browser.title()}" if parsed.browser else ""
+                        summaries.append(f"[dry-run] Would resolve & play '{parsed.query}' on YouTube{btxt}")
+                    emit(summaries[-1])
+                elif parsed.kind in ("open_url", "search"):
                     if self.cfg.mode != "dry-run":
                         _ok, msg = _open_url(parsed.target, browser=parsed.browser)
                         summaries.append(msg)
