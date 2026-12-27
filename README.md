@@ -42,7 +42,8 @@ Type or speak everyday commands — CursorFlow parses them accurately instead of
 ### 5. Auto-Connect MCP Hub (20 AI Apps & Providers)
 - First-run read-only discovery scan (explicit user permission prompt) detects installed AI apps via standard config folders, Start Menu/Desktop shortcuts, and Windows Store packages.
 - One-click MCP setup with automatic `*.cursorflow.bak` backups for **Google Antigravity**, **Claude Desktop**, **Claude Code**, **Cursor IDE**, **VS Code / Copilot**, **Zed**, **Windsurf**, **Gemini CLI**, **Continue.dev**, and **LM Studio**.
-- Exposes 8 MCP tools: `cursorflow_status`, `cursorflow_observe`, `cursorflow_check_safety`, `cursorflow_run_task`, `cursorflow_auto_connect`, `cursorflow_list_connectors`, `cursorflow_mcp_config`, `cursorflow_preview_cursor`.
+- Exposes **10 MCP tools**: `cursorflow_status`, `cursorflow_observe`, `cursorflow_check_safety`, `cursorflow_run_task`, `cursorflow_act`, `cursorflow_run_agent`, `cursorflow_auto_connect`, `cursorflow_list_connectors`, `cursorflow_mcp_config`, `cursorflow_preview_cursor`.
+- Includes a **vision-action desktop agent loop** (`cursorflow/agent.py`) that captures screenshots, requests validated actions (`click`, `double`, `right_click`, `drag`, `scroll`, `type`, `press`, `hold`, `wait`, `done`), checks every step through Safety Guard, animates the cursor overlay, and stops on `done`, `max_steps`, or Double-Escape (`Esc ×2`).
 
 ### 6. Safety Guard & Double-Escape Stop
 - Defaults to **`dry-run`** mode.
